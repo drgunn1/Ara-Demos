@@ -1,0 +1,4 @@
+#!/bin/sh
+# Start the "Future Beets the weeds" demo on the Weston display.
+# Options are passed through, e.g.:  future-beets --windowed
+exec /opt/ara-demos/future-beets/run_demo_qt.sh "$@"

@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+"""Live weed / sugar beet demo on i.MX95 + Ara240, shown on the Weston display.
+
+  H.264 file -> v4l2h264dec (VPU) -> BGRx -> tee
+     |- inference: [per-video zoom/crop] letterbox -> RGB -> int8 quantise (-> CHW for planar models) -> tensor_filter(ara2) -> appsink
+     |             -> decode.py (int8, per-class thresholds) -> latest detections
+     '- display:   cairooverlay (boxes, aim-point crosshairs, HUD) -> waylandsink fullscreen
+
+The inference branch is leaky (always the newest frame), so playback runs at video rate and
+overlays are from the most recent completed inference (typically 1-2 frames behind).
+
+--streams N runs N appsrc -> tensor_filter(ara2) chains and hands each new frame to an idle one,
+so one frame's PCIe transfer / host work overlaps another's NPU compute (one tensor_filter call
+is synchronous: ~26 ms compute inside ~40 ms). Decode runs after a queue, off the filter thread.
+
+Run on the board:
+  python3 weed_demo.py --model ara_test/model/model.dvm --ioparams ara_test/ioparams.json videos/*.mp4 --loop
+Play / pause: left-click / tap anywhere, or press Space / P on the board's keyboard.
+Boxes on / off: right-click, or press W. Close: middle-click twice (within 3 s), or Esc / Q.
+(Buttons bottom-left show the state.) The i.MX waylandsink has no GstNavigation, so the demo reads the
+mouse / keyboard / touchscreen straight from /dev/input (Weston still gets them too).
+Remotely:  pkill -USR1 -f "python3 [w]eed_demo"  (pause)   pkill -USR2 -f "python3 [w]eed_demo"  (boxes)
+           pkill -RTMIN -f "^python3 [w]eed_demo"  (headless on / off: inference + stats, no video)
+Verify overlays without a screen:
+  python3 weed_demo.py ... --out-dir /tmp/frames videos/01_*.mp4
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gst", "1.0")
+gi.require_version("GstApp", "1.0")
+gi.require_version("GstPbutils", "1.0")
+gi.require_version("GstVideo", "1.0")
+from gi.repository import GLib, Gst, GstVideo  # noqa: E402
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from decode import NAMES, decode, fit_region, qparams_from_ioparams  # noqa: E402
+import gstfast  # noqa: E402
+import sources  # noqa: E402
+
+HW_METRICS = "/usr/libexec/ara2/scripts/hw_metrics.out"  # what ara2-metrics runs
+
+SLOT = {64: 0, 2: 1, 3: 2}  # channels -> box / cls / kpt
+
+
+def _die_with_parent():
+    """Child gets SIGTERM if the demo dies (kill, timeout), so no orphaned metrics readers."""
+    import ctypes
+    import signal
+
+    ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
+class Demo:
+    def __init__(self, a):
+        self.a = a
+        self.qp = qparams_from_ioparams(a.ioparams)
+        self.conf = (a.beet_conf, a.weed_conf)
+        self.lock = threading.Lock()
+        self.dets = []
+        self.frame_wh = None
+        self.hud = True  # draw stats + buttons on the video (False when an app shows them, e.g. Qt)
+        # headless: inference and stats only; the display branch ends in a fakesink (no colour
+        # conversion, overlay drawing, G2D scaling or Wayland output)
+        self.headless = bool(getattr(a, "headless", False))
+        self.draw_times = []  # display frame times (for a display-rate readout)
+        self.shapes = None
+        self.inf_times = []
+        self.dec_ms = 0.0
+        self.inf_ms = 0.0
+        self.files = list(a.videos)
+        self.idx = 0
+        self.loop = GLib.MainLoop()
+        self.total_inf = 0
+        self.pre_ms = 0.0
+        self.paused = False
+        self.show_boxes = True
+        self.close_armed = 0.0  # time of the first middle-click (close needs a second one)
+        self.npu_util = self.npu_temp = None
+        # capture -> aim point timing, per frame, in pipeline running time (ns):
+        # cap = buffer PTS (camera: driver / sensor capture time), inp = reaches on_frame,
+        # pre = preprocessed, push = handed to a tensor_filter, npu = invoke returned, aim = decoded
+        self.stamps = {}  # seq -> dict of the above
+        self.lags = []  # last 300 finished frames: (cap->inp, pre, wait, npu, post, total) in ms
+        self.lag = None  # summary for the UI / report
+        self.scales = {}
+        if a.scales and os.path.exists(a.scales):
+            self.scales = {k: v for k, v in json.load(open(a.scales)).items() if not k.startswith("_")}
+        # input quantisation from ioparams.json: q = trunc(x/255/inputQn) + inputOffset, as a LUT
+        inp = json.load(open(a.ioparams))["inputs"]["input_list"][0]
+        x = np.arange(256, dtype=np.float64) / 255.0
+        lut = np.clip(np.round(x / inp["inputQn"]) + inp["inputOffset"], -128, 127).astype(np.int8)
+        self.lut = lut.view(np.uint8)
+        size = inp["size"]
+        # model input: [1, 3, H, W] (planar, the host splits RGB) or [1, H, W, 3] (interleaved: the
+        # model's first layer transposes on the NPU, so the host only quantises the G2D's RGB rows)
+        self.hwc = size[-1] == 3 and size[1] != 3
+        self.in_h, self.in_w = (size[1], size[2]) if self.hwc else (size[2], size[3])
+        self.level = {self.in_h // 8: 0, self.in_h // 16: 1, self.in_h // 32: 2}  # grid height -> stride level
+        self.ring = None  # preallocated int8 frames (HWC or CHW, as the model wants) pushed to the NPU without copying (build())
+        self.lat_n = 0
+
+    # ---------------- pipeline ----------------
+    def video_size(self, path):
+        from gi.repository import GstPbutils
+
+        info = GstPbutils.Discoverer.new(5 * Gst.SECOND).discover_uri(Gst.filename_to_uri(os.path.abspath(path)))
+        v = info.get_video_streams()[0]
+        return v.get_width(), v.get_height()
+
+    def build(self, path):
+        W, H = sources.size_of(path) or self.video_size(path)
+        # per-video zoom so plants are about training size (video_scales.json, by filename prefix);
+        # output sizes are multiples of 16 so G2D doesn't pad rows (578 -> 580 broke the reshape)
+        cfg = next((v for k, v in self.scales.items() if os.path.basename(path).startswith(k)), {})
+        self.zoom = cfg.get("scale")
+        self.crop, (self.fit_w, self.fit_h), (self.pad_x, self.pad_y), self.lb_scale = fit_region(
+            W, H, self.zoom, cfg.get("cx", 0.5), cfg.get("cy", 0.5), (self.in_w, self.in_h)
+        )
+        x0, y0, cw, ch = self.crop
+        self.cropped = (cw, ch) != (W, H)
+        crop = f"videocrop left={x0} top={y0} right={W - x0 - cw} bottom={H - y0 - ch} ! " if self.cropped else ""
+        # fresh frames each video: the letterbox (Ultralytics grey 114) depends on the frame size.
+        # streams + 3 frames: one per stream in the NPU, the waiting one, the one being written, spare
+        shape = (self.in_h, self.in_w, 3) if self.hwc else (3, self.in_h, self.in_w)
+        self.ring = gstfast.Ring(self.a.streams + 3, shape, fill=self.lut[114])
+        headless = self.headless and not self.a.out_dir
+        if self.a.out_dir:
+            os.makedirs(self.a.out_dir, exist_ok=True)
+            sink = f"videoconvert ! jpegenc quality=85 ! multifilesink location={self.a.out_dir}/{self.idx:02d}_frame_%05d.jpg"
+        else:
+            sink = self.a.display_sink
+        if headless:
+            # sync=true keeps files at their own frame rate, as the screen did
+            display = "t. ! queue name=dq max-size-buffers=2 leaky=downstream ! fakesink name=hs sync=true"
+            self.frame_wh = (W, H)  # no overlay to report it
+        else:
+            display = (f"t. ! queue name=dq max-size-buffers=2 leaky=downstream ! videoconvert ! "
+                       f"video/x-raw,format=BGRx ! cairooverlay name=ov ! {sink}")
+        self.draw_times = []
+        dims = f"3:{self.in_w}:{self.in_h}:1" if self.hwc else f"{self.in_w}:{self.in_h}:3:1"  # innermost first
+        tensor_caps = f"other/tensors,num_tensors=1,format=static,dimensions={dims},types=int8,framerate=0/1"
+        desc = (
+            # file (VPU decode) or live camera -> BGRx via G2D -> tee (sources.py)
+            sources.source_head(path)
+            # inference input: G2D scales to the aspect-correct size; letterbox + int8 (+ CHW) in on_frame()
+            + f"t. ! queue max-size-buffers=1 leaky=downstream ! {crop}imxvideoconvert_g2d ! "
+            f"video/x-raw,format=RGB,width={self.fit_w},height={self.fit_h} ! "
+            "appsink name=pre emit-signals=true sync=false async=false max-buffers=1 drop=true "
+            + "".join(
+                f'appsrc name=src{i} is-live=true format=time caps="{tensor_caps}" ! '
+                f"tensor_filter name=nn{i} framework=ara2 model={self.a.model} latency=1 ! "
+                f"queue max-size-buffers=2 leaky=downstream ! "  # decode in its own thread
+                f"appsink name=inf{i} emit-signals=true sync=false async=false max-buffers=1 drop=true "
+                for i in range(self.a.streams)
+            )
+            # display (leaky: a slow screen drops frames instead of stalling decode + inference)
+            + display
+        )
+        p = Gst.parse_launch(desc)
+        n = self.a.streams
+        self.appsrcs = [p.get_by_name(f"src{i}") for i in range(n)]
+        self.nns = [p.get_by_name(f"nn{i}") for i in range(n)]
+        self.busy = [False] * n  # stream i has a frame queued or in the NPU
+        self.pending = None  # newest preprocessed frame waiting for a free stream
+        self.seq = 0
+        self.last_seq = -1
+        for i, nn in enumerate(self.nns):  # free the stream the moment its invoke returns
+            nn.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_invoke_done, i)
+
+        # appsrc never ends by itself: forward the file's EOS so the pipeline can finish
+        def on_event(pad, info):
+            if info.get_event().type == Gst.EventType.EOS:
+                with self.lock:
+                    self.pending = None
+                for src in self.appsrcs:
+                    src.emit("end-of-stream")
+            return Gst.PadProbeReturn.OK
+
+        p.get_by_name("t").get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, on_event)
+        p.get_by_name("pre").connect("new-sample", self.on_frame)
+        for i in range(n):
+            p.get_by_name(f"inf{i}").connect("new-sample", self.on_tensor)
+        ov = p.get_by_name("ov")
+        if ov is not None:
+            ov.connect("caps-changed", self.on_caps)
+            ov.connect("draw", self.on_draw)
+            # pointer / touch / key events from the display travel upstream through the overlay
+            ov.get_static_pad("src").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self.on_nav)
+        bus = p.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self.on_msg)
+        return p
+
+    def start_next(self):
+        if self.idx >= len(self.files):
+            if not self.a.loop:
+                self.loop.quit()
+                return False
+            self.idx = 0
+        path = self.files[self.idx]
+        self.idx += 1
+        self.name = sources.describe(path)
+        self.source = path
+        print(f"playing {self.name}", flush=True)
+        with self.lock:
+            self.dets, self.frame_wh = [], None
+            self.stamps, self.lags, self.lag = {}, [], None
+        self.paused = False
+        self.pipe = self.build(path)
+        self.pipe.set_state(Gst.State.PLAYING)
+        return False
+
+    # ---------------- play / pause ----------------
+    def on_nav(self, pad, info):
+        ev = info.get_event()
+        if ev.type == Gst.EventType.NAVIGATION:
+            t = GstVideo.Navigation.event_get_type(ev)
+            N = GstVideo.NavigationEventType
+            if t in (N.MOUSE_BUTTON_PRESS, getattr(N, "TOUCH_DOWN", None)):
+                GLib.idle_add(self.toggle_pause)
+            elif t == N.KEY_PRESS:
+                ok, key = GstVideo.Navigation.event_parse_key_event(ev)
+                if ok and key in ("space", " ", "p", "P", "KP_Space"):
+                    GLib.idle_add(self.toggle_pause)
+        return Gst.PadProbeReturn.OK
+
+    def start_input(self):
+        """Watch /dev/input/event* for a left click, touch or Space / P key press."""
+        import glob
+        import select
+        import struct
+
+        fmt = "llHHi"  # struct input_event: timeval, type, code, value
+        size = struct.calcsize(fmt)
+        EV_KEY, KEY_SPACE, KEY_P, KEY_W, KEY_ESC, KEY_Q = 1, 57, 25, 17, 1, 16
+        BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH = 0x110, 0x111, 0x112, 0x14A
+        actions = {BTN_LEFT: self.toggle_pause, BTN_TOUCH: self.toggle_pause, KEY_SPACE: self.toggle_pause,
+                   KEY_P: self.toggle_pause, BTN_RIGHT: self.toggle_boxes, KEY_W: self.toggle_boxes,
+                   BTN_MIDDLE: self.request_close, KEY_ESC: self.close_now, KEY_Q: self.close_now}
+        fds = []
+        for path in sorted(glob.glob("/dev/input/event*")):
+            try:
+                fds.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+        if not fds:
+            print("no /dev/input devices readable: use pkill -USR1 to pause", flush=True)
+            return
+
+        def reader():
+            last = {}
+            while True:
+                ready, _, _ = select.select(fds, [], [])
+                for fd in ready:
+                    try:
+                        data = os.read(fd, size * 64)
+                    except OSError:
+                        continue
+                    for off in range(0, len(data) - size + 1, size):
+                        _, _, typ, code, value = struct.unpack_from(fmt, data, off)
+                        if typ == EV_KEY and value == 1 and code in actions:
+                            fn, now = actions[code], time.monotonic()
+                            if now - last.get(fn, 0.0) > 0.25:  # debounce (touch + click from one tap)
+                                last[fn] = now
+                                GLib.idle_add(fn)
+
+        threading.Thread(target=reader, daemon=True).start()
+        print(f"play/pause, boxes, close: watching {len(fds)} input devices", flush=True)
+
+    def restart_current(self):
+        """Rebuild the pipeline for the current source (e.g. after switching headless mode);
+        a file carries on from the same position."""
+        pos = None
+        pipe = getattr(self, "pipe", None)
+        if pipe is not None:
+            ok, p = pipe.query_position(Gst.Format.TIME)
+            pos = p if ok and p > 0 else None
+            pipe.set_state(Gst.State.NULL)
+            self.pipe = None
+        self.idx = max(self.idx - 1, 0)
+        self.start_next()
+        if pos and not sources.is_camera(self.source) and self.pipe is not None:
+            print(f"  continuing at {pos / Gst.SECOND:.1f} s", flush=True)
+            self.pipe.get_state(3 * Gst.SECOND)
+            # flushing seek sent upstream from the display branch (as redraw_paused does)
+            self.pipe.get_by_name("dq").get_static_pad("src").send_event(Gst.Event.new_seek(
+                1.0, Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+                Gst.SeekType.SET, pos, Gst.SeekType.NONE, -1))
+
+    def toggle_headless(self, *_):
+        self.headless = not self.headless
+        print(f"headless {'on' if self.headless else 'off'}", flush=True)
+        self.restart_current()
+        return False
+
+    def toggle_boxes(self, *_):
+        self.show_boxes = not self.show_boxes
+        print(f"boxes {'on' if self.show_boxes else 'off'}", flush=True)
+        self.redraw_paused()
+        return False
+
+    def redraw_paused(self):
+        if self.paused and getattr(self, "pipe", None) is not None:
+            # a paused pipeline draws nothing new: re-show the same frame (flushing, accurate seek
+            # to the current position, sent upstream from the overlay) so it is redrawn
+            ok, pos = self.pipe.query_position(Gst.Format.TIME)
+            ov = self.pipe.get_by_name("ov")
+            if ok and ov is not None:
+                ov.send_event(Gst.Event.new_seek(1.0, Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.ACCURATE,
+                                                 Gst.SeekType.SET, pos, Gst.SeekType.NONE, -1))
+
+    def request_close(self, *_):
+        now = time.monotonic()
+        if now - self.close_armed < 3.0:
+            return self.close_now()
+        self.close_armed = now  # first middle-click: ask for a second one
+        print("close requested: middle-click again within 3 s", flush=True)
+        self.redraw_paused()
+
+        def disarm():
+            if time.monotonic() - self.close_armed >= 2.9:
+                self.close_armed = 0.0
+                self.redraw_paused()
+            return False
+
+        GLib.timeout_add(3000, disarm)
+        return False
+
+    def close_now(self, *_):
+        print("closing", flush=True)
+        self.loop.quit()
+        return False
+
+    def toggle_pause(self, *_):
+        pipe = getattr(self, "pipe", None)
+        if pipe is None:
+            return False
+        if self.paused:
+            self.paused = False
+            pipe.set_state(Gst.State.PLAYING)
+            print("resumed", flush=True)
+        else:
+            # let the frame being drawn now carry the PAUSED marker, then freeze on it
+            self.paused = True
+            GLib.timeout_add(40, lambda: pipe.set_state(Gst.State.PAUSED) and False)
+            print("paused", flush=True)
+        return False  # also a GLib source callback
+
+    def play_sources(self, srcs):
+        """Switch to a new play list (files and/or cameras) right away."""
+        if getattr(self, "pipe", None) is not None:
+            self.pipe.set_state(Gst.State.NULL)
+            self.pipe = None
+        self.files, self.idx = list(srcs), 0
+        self.start_next()
+
+    def on_msg(self, bus, msg):
+        if msg.type == Gst.MessageType.EOS:
+            self.report()
+            self.pipe.set_state(Gst.State.NULL)
+            GLib.idle_add(self.start_next)
+        elif msg.type == Gst.MessageType.ERROR:
+            err, dbg = msg.parse_error()
+            print(f"ERROR {err.message}\n{dbg}", flush=True)
+            self.pipe.set_state(Gst.State.NULL)
+            GLib.idle_add(self.start_next)
+
+    def report(self):
+        t = self.inf_times
+        fps = (len(t) - 1) / (t[-1] - t[0]) if len(t) > 2 else 0
+        d = self.draw_times
+        disp = "off (headless)" if self.headless else f"{(len(d) - 1) / (d[-1] - d[0]):.0f} fps" if len(d) > 2 else "--"
+        print(f"  {self.name}: zoom {self.zoom or 'fit'}, streams {self.a.streams}, inference {fps:.1f} FPS, {self.inf_ms:.1f} ms/frame, NPU {self.npu_util}%, pre {self.pre_ms:.1f} ms, post {self.dec_ms:.1f} ms, display {disp}, last frame {self.counts()}", flush=True)
+        if self.lag:
+            L = self.lag
+            m = L["mean"]
+            if sources.is_camera(getattr(self, "source", "")):
+                print(f"  capture->aim {m[5]:.1f} ms mean (p50 {L['p50']:.1f}, p95 {L['p95']:.1f}, min {L['min']:.1f}, max {L['max']:.1f}, n {L['n']}): "
+                      f"capture->app {m[0]:.1f}, pre {m[1]:.1f}, wait {m[2]:.1f}, NPU {m[3]:.1f}, post {m[4]:.1f} ms", flush=True)
+            else:  # a file's PTS is not a capture time: from the frame reaching the app
+                print(f"  frame->aim {m[5] - m[0]:.1f} ms mean: pre {m[1]:.1f}, wait {m[2]:.1f}, NPU {m[3]:.1f}, post {m[4]:.1f} ms", flush=True)
+
+    # ---------------- capture -> aim timing ----------------
+    def now_rt(self):
+        """Pipeline running time now (same clock / base as live-source buffer PTS)."""
+        p = getattr(self, "pipe", None)
+        clk = p.get_clock() if p else None
+        return clk.get_time() - p.get_base_time() if clk else Gst.CLOCK_TIME_NONE
+
+    def _lag_done(self, st):
+        ms = lambda a, b: (st[b] - st[a]) / 1e6
+        self.lags = (self.lags + [(ms("cap", "inp"), ms("inp", "pre"), ms("pre", "push"),
+                                   ms("push", "npu"), ms("npu", "aim"), ms("cap", "aim"))])[-300:]
+        if len(self.lags) >= 10:
+            a = np.array(self.lags)
+            self.lag = {
+                "mean": a.mean(0).round(1).tolist(),  # per stage + total
+                "p50": float(np.percentile(a[:, 5], 50)),
+                "p95": float(np.percentile(a[:, 5], 95)),
+                "min": float(a[:, 5].min()),
+                "max": float(a[:, 5].max()),
+                "n": len(a),
+            }
+
+    # ---------------- preprocessing (NEON via OpenCV) ----------------
+    def on_frame(self, sink):
+        s = sink.emit("pull-sample")
+        buf = s.get_buffer()
+        st = {"cap": buf.pts, "inp": self.now_rt()}
+        t0 = time.perf_counter()
+        h, w = self.fit_h, self.fit_w
+        stride = (w * 3 + 3) & ~3  # GStreamer RGB rows are 4-byte aligned
+        frame = self.ring.next()
+        # read the G2D output in place (no copy), quantise with a 256-entry table (exact int8 as
+        # uint8 bits) straight into the frame that goes to the NPU (planar models: split HWC -> CHW)
+        full = (w, h) == (self.in_w, self.in_h)
+        with gstfast.mapped(buf) as x:
+            rgb = x[: h * stride].reshape(h, stride)[:, : w * 3].reshape(h, w, 3)
+            if self.hwc and full:  # one pass: quantise straight into the NPU frame
+                cv2.LUT(rgb, self.lut, dst=frame)
+            else:
+                q = cv2.LUT(rgb, self.lut)
+        if self.hwc:
+            if not full:
+                frame[self.pad_y : self.pad_y + h, self.pad_x : self.pad_x + w] = q
+        elif full:
+            cv2.split(q, [frame[0], frame[1], frame[2]])
+        else:  # letterboxed: planes go into the middle of the grey frame
+            for c, plane in enumerate(cv2.split(q)):
+                frame[c, self.pad_y : self.pad_y + h, self.pad_x : self.pad_x + w] = plane
+        self.pre_ms = 0.9 * self.pre_ms + 0.1 * (time.perf_counter() - t0) * 1000
+        st["pre"] = self.now_rt()
+        with self.lock:
+            free = [i for i, b in enumerate(self.busy) if not b]
+            if free:
+                self._push(free[0], (frame, st))
+            else:
+                self.pending = (frame, st)  # replaces any older waiting frame
+        return Gst.FlowReturn.OK
+
+    def _push(self, i, item):  # call with self.lock held
+        frame, st = item
+        st["push"] = self.now_rt()
+        self.stamps[self.seq] = st
+        self.stamps.pop(self.seq - 64, None)  # forget frames whose result never came
+        self.busy[i] = True
+        # PTS = frame number, to drop out-of-order results; wraps the ring frame without copying
+        gstfast.Ring.push(self.appsrcs[i], frame, self.seq * Gst.MSECOND)
+        self.seq += 1
+
+    def on_invoke_done(self, pad, info, i):
+        t = self.now_rt()
+        with self.lock:
+            st = self.stamps.get(info.get_buffer().pts // Gst.MSECOND)
+            if st is not None:
+                st["npu"] = t
+            self.busy[i] = False
+            if self.pending is not None:
+                item, self.pending = self.pending, None
+                self._push(i, item)
+        return Gst.PadProbeReturn.OK
+
+    # ---------------- inference results ----------------
+    def on_tensor(self, sink):
+        s = sink.emit("pull-sample")
+        if self.shapes is None:
+            dims = s.get_caps().get_structure(0).get_value("dimensions").split(",")
+            self.shapes = [tuple(int(x) for x in reversed(d.split(":"))) for d in dims]  # NNS dims are innermost-first
+            self.slots = [3 * SLOT[sh[1]] + self.level[sh[2]] for sh in self.shapes]
+        buf = s.get_buffer()
+        seq = buf.pts // Gst.MSECOND
+        t0 = time.perf_counter()
+        outs = [None] * 9
+        with gstfast.mapped_memories(buf) as mems:  # NPU outputs in place, no copies
+            for i, m in enumerate(mems):
+                outs[self.slots[i]] = m.reshape(self.shapes[i])
+            dets = decode(outs, conf=self.conf, qparams=self.qp)
+        self.dec_ms = 0.9 * self.dec_ms + 0.1 * (time.perf_counter() - t0) * 1000
+        self.lat_n += 1
+        if self.lat_n % 10 == 1:  # avg invoke time, us (tensor_filter keeps the last 10)
+            lat = [v for v in (nn.get_property("latency") for nn in self.nns) if v > 0]
+            if lat:
+                self.inf_ms = sum(lat) / len(lat) / 1000.0
+        now = time.perf_counter()
+        t_aim = self.now_rt()
+        with self.lock:
+            if seq > self.last_seq:  # streams can finish out of order: keep the newest frame
+                self.dets, self.last_seq = dets, seq
+            st = self.stamps.pop(seq, None)
+            # skip the first frames of a (re)start: the pipeline is still warming up (first ~1 s)
+            if st is not None and "npu" in st and st["cap"] != Gst.CLOCK_TIME_NONE and seq >= 15:
+                st["aim"] = t_aim
+                self._lag_done(st)
+            self.inf_times = (self.inf_times + [now])[-60:]
+        self.total_inf += 1
+        return Gst.FlowReturn.OK
+
+    # ---------------- overlay ----------------
+    def on_caps(self, ov, caps):
+        st = caps.get_structure(0)
+        self.frame_wh = (st.get_value("width"), st.get_value("height"))
+
+    def counts(self):
+        with self.lock:
+            d = list(self.dets)
+        return {n: sum(x[5] == c for x in d) for c, n in enumerate(NAMES)}
+
+    def on_draw(self, ov, cr, ts, dur):
+        if not self.frame_wh:
+            return
+        W, H = self.frame_wh
+        px, py = self.pad_x, self.pad_y
+        sx, sy = self.lb_scale
+        cx0, cy0, cw, ch = self.crop
+        with self.lock:
+            dets, times = list(self.dets), list(self.inf_times)
+        lw = max(1.5, W / 450)
+        cr.select_font_face("Sans", 0, 1)
+        for x1, y1, x2, y2, sc, c, kx, ky, kv in dets if self.show_boxes else ():
+            x1, x2, kx = (x1 - px) / sx + cx0, (x2 - px) / sx + cx0, (kx - px) / sx + cx0
+            y1, y2, ky = (y1 - py) / sy + cy0, (y2 - py) / sy + cy0, (ky - py) / sy + cy0
+            if c == 1:  # weed: red box + laser crosshair
+                cr.set_source_rgba(1, 0.15, 0.1, 0.95)
+                cr.set_line_width(lw * 1.4)
+                cr.rectangle(x1, y1, x2 - x1, y2 - y1)
+                cr.stroke()
+                r = max(6, 0.25 * min(x2 - x1, y2 - y1))
+                cr.set_source_rgba(1, 1, 0, 1)
+                cr.set_line_width(lw)
+                cr.arc(kx, ky, r, 0, 6.2832)
+                cr.move_to(kx - 1.6 * r, ky)
+                cr.line_to(kx + 1.6 * r, ky)
+                cr.move_to(kx, ky - 1.6 * r)
+                cr.line_to(kx, ky + 1.6 * r)
+                cr.stroke()
+                label = f"weed {sc:.2f}"
+                cr.set_source_rgba(1, 0.15, 0.1, 1)
+            else:  # sugar beet: thin green box
+                cr.set_source_rgba(0.2, 1, 0.3, 0.85)
+                cr.set_line_width(lw)
+                cr.rectangle(x1, y1, x2 - x1, y2 - y1)
+                cr.stroke()
+                label = f"beet {sc:.2f}"
+            cr.set_font_size(max(10, W / 70))
+            cr.move_to(x1 + 2, max(y1 - 3, 12))
+            cr.show_text(label)
+        if self.cropped:  # region the model sees
+            cr.set_source_rgba(1, 1, 1, 0.7)
+            cr.set_line_width(max(1, W / 600))
+            cr.set_dash([8, 6])
+            cr.rectangle(cx0, cy0, cw, ch)
+            cr.stroke()
+            cr.set_dash([])
+        self.draw_times = (self.draw_times + [time.perf_counter()])[-60:]
+        if not self.hud:
+            return
+        # HUD
+        fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 2 else 0
+        nw = sum(d[5] == 1 for d in dets)
+        nb = len(dets) - nw
+        util = "--" if self.npu_util is None else f"{self.npu_util:3.0f}%"
+        temp = "" if self.npu_temp is None else f"  {self.npu_temp:.0f}\u00b0C"
+        zoom = "fit" if self.zoom is None else f"{self.zoom:g}x"
+        lines = (
+            f"Ara240 {fps:4.1f} FPS  infer {self.inf_ms:4.1f} ms  NPU {util}{temp}  |  pre {self.pre_ms:3.1f} ms  post {self.dec_ms:3.1f} ms",
+            f"weeds {nw}  beets {nb}  |  zoom {zoom}  |  {self.name}",
+        )
+        fs = max(12, W / 60)
+        cr.set_font_size(fs)
+        cr.set_source_rgba(0, 0, 0, 0.6)
+        cr.rectangle(0, 0, W, fs * 2.7)
+        cr.fill()
+        cr.set_source_rgba(1, 1, 1, 1)
+        for i, line in enumerate(lines):
+            cr.move_to(fs * 0.4, fs * (1.15 + 1.25 * i))
+            cr.show_text(line)
+        self.draw_buttons(cr, W, H, fs)
+
+    def draw_buttons(self, cr, W, H, fs):
+        r = max(14, W / 40)
+        cy = H - r * 1.9
+        lab = fs * 0.75
+        armed = time.monotonic() - self.close_armed < 3.0
+        keys = ("Space / L-click", "W / R-click", "Esc / M-click x2")
+        cr.set_font_size(lab)
+        widths = [cr.text_extents(k).width for k in keys]
+        gap = max(2.6 * r, max(widths) + lab)  # centre-to-centre, so key hints never overlap
+        x0 = max(1.6 * r, widths[0] / 2 + 8)
+        for i, key in enumerate(keys):
+            cx = x0 + gap * i
+            cr.set_source_rgba(0, 0, 0, 0.55)
+            cr.arc(cx, cy, r, 0, 6.2832)
+            cr.fill()
+            cr.set_source_rgba(1, 1, 1, 0.95)
+            if i == 0 and self.paused:  # play triangle
+                cr.move_to(cx - r * 0.35, cy - r * 0.5)
+                cr.line_to(cx + r * 0.55, cy)
+                cr.line_to(cx - r * 0.35, cy + r * 0.5)
+                cr.close_path()
+                cr.fill()
+            elif i == 0:  # pause bars
+                bw, bh = r * 0.22, r * 0.9
+                cr.rectangle(cx - r * 0.4, cy - bh / 2, bw, bh)
+                cr.rectangle(cx + r * 0.18, cy - bh / 2, bw, bh)
+                cr.fill()
+            elif i == 2:  # close: an X, red disc while waiting for the confirming click
+                if armed:
+                    cr.set_source_rgba(0.85, 0.1, 0.1, 0.95)
+                    cr.arc(cx, cy, r, 0, 6.2832)
+                    cr.fill()
+                    cr.set_source_rgba(1, 1, 1, 1)
+                cr.set_line_width(max(2, r / 6))
+                d = r * 0.4
+                cr.move_to(cx - d, cy - d)
+                cr.line_to(cx + d, cy + d)
+                cr.move_to(cx + d, cy - d)
+                cr.line_to(cx - d, cy + d)
+                cr.stroke()
+            else:  # boxes: a box with an aim point, struck through when off
+                cr.set_line_width(max(1.5, r / 9))
+                if self.show_boxes:
+                    cr.set_source_rgba(1, 0.3, 0.25, 1)
+                cr.rectangle(cx - r * 0.5, cy - r * 0.4, r, r * 0.8)
+                cr.stroke()
+                cr.arc(cx, cy, r * 0.12, 0, 6.2832)
+                cr.fill()
+                if not self.show_boxes:
+                    cr.set_source_rgba(1, 1, 1, 0.95)
+                    cr.move_to(cx - r * 0.65, cy + r * 0.65)
+                    cr.line_to(cx + r * 0.65, cy - r * 0.65)
+                    cr.stroke()
+            cr.set_source_rgba(0, 0, 0, 0.6)  # key hint under the button
+            cr.set_font_size(lab)
+            ext = cr.text_extents(key)
+            cr.rectangle(cx - ext.width / 2 - 3, cy + r + 2, ext.width + 6, lab * 1.3)
+            cr.fill()
+            cr.set_source_rgba(1, 1, 1, 0.95)
+            cr.move_to(cx - ext.width / 2, cy + r + 2 + lab)
+            cr.show_text(key)
+        x = x0 + gap * 2 + r * 1.6
+        cr.set_font_size(fs * 1.3)
+        msgs = (["PAUSED"] if self.paused else []) + ([] if self.show_boxes else ["boxes off"])
+        msgs += ["middle-click again to close"] if armed else []
+        if msgs:
+            cr.set_source_rgba(1, 1, 1, 0.95)
+            cr.move_to(x, cy + fs * 0.45)
+            cr.show_text("   ".join(msgs))
+
+    # ---------------- NPU utilisation / temperature (ara2-metrics option 6) ----------------
+    def start_metrics(self):
+        if not os.path.exists(HW_METRICS):
+            return
+        import pty
+
+        mfd, sfd = pty.openpty()  # a tty, so the tool line-buffers its output
+        try:
+            self.metrics = subprocess.Popen(
+                [HW_METRICS], stdin=subprocess.PIPE, stdout=sfd, stderr=sfd, text=True, preexec_fn=_die_with_parent
+            )
+        except OSError as e:
+            print(f"NPU metrics unavailable: {e}", flush=True)
+            return
+        os.close(sfd)
+        self.metrics.stdin.write("6\n")
+        self.metrics.stdin.flush()
+
+        def reader():
+            buf = b""
+            while True:
+                try:
+                    chunk = os.read(mfd, 4096)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                buf += chunk
+                *done, buf = buf.split(b"\n")
+                for line in done:
+                    if m := re.search(rb"Utilization\s*:\s*([\d.]+)", line):
+                        self.npu_util = float(m.group(1))
+                    elif m := re.search(rb"Temperature\s*:\s*([\d.]+)", line):
+                        self.npu_temp = float(m.group(1))
+
+        threading.Thread(target=reader, daemon=True).start()
+
+    def stop_metrics(self):
+        m = getattr(self, "metrics", None)
+        if m and m.poll() is None:
+            try:
+                m.stdin.write("0\n")
+                m.stdin.flush()
+                m.wait(2)
+            except Exception:
+                m.kill()
+
+    def run(self):
+        self.start_metrics()
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: self.toggle_pause() or True)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, lambda: self.toggle_boxes() or True)
+        # GLib's signal source can't take real-time signals: a Python handler hands it to the main loop
+        signal.signal(signal.SIGRTMIN, lambda *_: GLib.idle_add(self.toggle_headless))
+        for sig in (signal.SIGINT, signal.SIGTERM):  # GLib's loop otherwise swallows Ctrl+C
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: self.loop.quit() or False)
+        if not self.a.out_dir:
+            self.start_input()
+        GLib.idle_add(self.start_next)
+        if getattr(self.a, "report_every", 0):
+            GLib.timeout_add(int(self.a.report_every * 1000), lambda: self.report() or True)
+        try:
+            self.loop.run()
+        except KeyboardInterrupt:
+            pass
+        if getattr(self, "pipe", None):
+            self.pipe.set_state(Gst.State.NULL)
+        self.stop_metrics()
+        print(f"total inferences: {self.total_inf}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("videos", nargs="+")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--ioparams", required=True)
+    ap.add_argument("--weed-conf", type=float, default=0.55)
+    ap.add_argument("--beet-conf", type=float, default=0.55)
+    ap.add_argument("--loop", action="store_true")
+    ap.add_argument("--display-sink", default="imxvideoconvert_g2d ! waylandsink fullscreen=true sync=true",
+                    help="GStreamer tail for the display branch (e.g. 'fakesink sync=true' to benchmark without a screen)")
+    ap.add_argument("--streams", type=int, default=2, help="parallel tensor_filter instances (overlap transfer and compute)")
+    ap.add_argument("--scales", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "video_scales.json"),
+                    help="per-video zoom table (filename prefix -> scale, cx, cy); missing = fit whole frame")
+    ap.add_argument("--out-dir", help="write annotated JPEG frames instead of displaying")
+    ap.add_argument("--report-every", type=float, default=0, help="print stats + capture->aim timing every N seconds")
+    ap.add_argument("--headless", action="store_true", help="inference and stats only, nothing on the screen")
+    a = ap.parse_args()
+    os.environ.setdefault("XDG_RUNTIME_DIR", "/run/user/0")
+    os.environ.setdefault("WAYLAND_DISPLAY", "wayland-0")
+    Gst.init(None)
+    Demo(a).run()
+
+
+if __name__ == "__main__":
+    main()

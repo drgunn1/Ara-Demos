@@ -1,0 +1,27 @@
+Future Beets the weeds - i.MX95 + Kinara Ara240 weed detection demo
+====================================================================
+
+This package has three parts with different licences.
+
+1. Application (package future-beets)
+   weed_demo_qt.py, weed_demo.py, decode.py, sources.py, gstfast.py, video_scales.json,
+   run_demo_qt.sh, run_demo.sh, future-beets launcher and systemd unit.
+   Proprietary. All rights reserved by the owner of this layer.
+
+   assets/future_electronics_logo.svg is a trademark of Future Electronics and
+   is included only for this demonstration.
+
+2. Model (package future-beets-model)
+   ara576hwc/: YOLO11s-pose weights fine-tuned for 1024x576 input and compiled
+   for the Kinara Ara240 with the Ara SDK r3.0 (interleaved RGB input).
+   - Trained with Ultralytics YOLO11, which is licensed under AGPL-3.0
+     (https://github.com/ultralytics/ultralytics). Models trained with it are
+     covered by AGPL-3.0 unless an Ultralytics Enterprise licence applies.
+   - Training data: PhenoBench (University of Bonn), CC BY-SA 4.0
+     (https://www.phenobench.org).
+
+3. Videos (package future-beets-videos)
+   videos576/*.mp4: simulated top-down boom-camera clips made by stitching and
+   panning PhenoBench validation images. PhenoBench, University of Bonn,
+   CC BY-SA 4.0. Changes: tiles stitched into mosaics, cropped to 1024x576,
+   encoded as H.264 video.

@@ -1,0 +1,19 @@
+[Unit]
+Description=Future Beets the weeds (i.MX95 + Kinara Ara240 weed detection demo)
+After=weston.service ara2-proxy.service
+Requires=weston.service
+Wants=ara2-proxy.service
+
+[Service]
+Type=simple
+Environment=XDG_RUNTIME_DIR=/run/user/0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=QT_QPA_PLATFORM=wayland
+# give Weston a moment to create its socket after a cold boot
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/user/0/wayland-0 ] && exit 0; sleep 0.2; done; exit 1'
+ExecStart=/usr/bin/future-beets
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target

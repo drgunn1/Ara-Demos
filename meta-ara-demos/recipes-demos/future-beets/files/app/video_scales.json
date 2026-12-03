@@ -1,0 +1,14 @@
+{
+  "_comment": "Per-video input zoom so plants are near training size (sugar beet ~145 px, weed ~36 px across in the model input). scale = model px per video px, for the 1024x576 clips (1.0 = whole frame fills a 1024x576 model input); cx/cy = crop position 0..1 when zoomed in. Matched by filename prefix. From sweep_scales.py on the original 898x506 / 596x336 clips, rescaled to 1024 wide.",
+  "01": {"scale": 0.26},
+  "02": {"scale": 1.63},
+  "03": {"scale": 1.23},
+  "04": {"scale": 0.35},
+  "05": {"scale": 0.53},
+  "06": {"scale": 1.75},
+  "07": {"scale": 1.75},
+  "08": {"scale": 0.44},
+  "_sim": "09-14 (simulated boom camera, PhenoBench val) are at training scale: no entry = fit = 1.0",
+  "15": {"scale": 2.8},
+  "16": {"scale": 2.8, "cy": 1.0}
+}

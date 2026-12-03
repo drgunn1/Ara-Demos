@@ -1,0 +1,15 @@
+# Creates the demo's Python environment the first time bacnet-mcp.service starts
+# (see bacnet-mcp.service.d/10-bacnet-demo-setup.conf). Skipped once .venv exists.
+[Unit]
+Description=Python environment for the Agentic AI Network Monitoring demo (first start only)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!/usr/share/dm-agentic-ai-network-management/.venv/bin/python
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# uv keeps its CPython and cache under root's home, as for the eIQ AAF Connector
+Environment=HOME=/root
+ExecStart=/usr/bin/bacnet-demo-setup
+TimeoutStartSec=1800

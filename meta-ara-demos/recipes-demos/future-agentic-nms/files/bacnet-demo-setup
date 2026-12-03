@@ -1,0 +1,36 @@
+#!/bin/sh
+# Create the Python environment (.venv) of the Future/NXP Agentic AI Network Monitoring
+# demo from its uv.lock. Needs internet access once (uv downloads CPython 3.13.9 and the
+# packages); after that the demo runs offline.
+#
+#   bacnet-demo-setup           create .venv if it is missing
+#   bacnet-demo-setup --force   recreate it
+#
+# bacnet-mcp.service runs this automatically (through bacnet-demo-setup.service) the
+# first time it starts.
+
+APPDIR=/usr/share/dm-agentic-ai-network-management
+CONNECTOR_INSTALL=/usr/share/eiq/aaf-connector/install.sh
+
+if [ "$1" != "--force" ] && [ -x "$APPDIR/.venv/bin/python" ]; then
+    echo "The demo's Python environment is already set up ($APPDIR/.venv)."
+    exit 0
+fi
+
+if ! command -v uv >/dev/null 2>&1; then
+    echo "uv is not installed. Set up the eIQ AAF Connector first (it installs uv):" >&2
+    echo "    $CONNECTOR_INSTALL" >&2
+    exit 1
+fi
+
+cd "$APPDIR" || exit 1
+[ "$1" = "--force" ] && rm -rf .venv
+
+echo "Creating $APPDIR/.venv from uv.lock (needs internet; can take several minutes)..."
+# --frozen: install exactly what uv.lock pins, never re-resolve
+if ! uv sync --frozen --no-dev; then
+    echo "Setup failed; check the network connection and run bacnet-demo-setup again." >&2
+    rm -rf .venv
+    exit 1
+fi
+echo "Done. Start the demo with:  systemctl start bacnet-backend   (or $APPDIR/start-demo.sh)"

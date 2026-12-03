@@ -1,0 +1,150 @@
+"""Host-side (i.MX95) decode for the raw YOLO11-pose head outputs.
+
+Pure NumPy + OpenCV NMS so it runs on the Cortex-A55 without PyTorch.
+
+decode(outs, conf, iou, max_det, qparams)
+    outs    = [box0, box1, box2, cls0, cls1, cls2, kpt0, kpt1, kpt2], each [1, C, H, W]
+              float32 (ONNX) or raw int8 straight from the Ara240 (pass qparams)
+    conf    = scalar or per-class thresholds (sugar_beet, weed)
+    qparams = [(scale, offset)] * 9 in the same order; x = (q - offset) * scale
+-> list of (x1, y1, x2, y2, score, cls, aim_x, aim_y, aim_vis) in input-pixel coords
+
+With int8 input nothing is dequantised up front: class thresholds are converted into
+the int8 domain, and only cells that pass are dequantised and decoded.
+
+Thresholds (Ara240, 300 PhenoBench val images): weed 0.55 -> P 0.84 / R 0.64,
+weed 0.40 -> max F1 (P 0.74 / R 0.74); sugar beet 0.55 -> max F1 (P 0.94 / R 0.81).
+Class scores saturate near 0.89-0.95 after INT8, so keep thresholds <= 0.85.
+
+Self-test against Ultralytics:
+  python decode.py --onnx model/sugarbeet_weed_pose_raw.onnx --weights runs/sugarbeet_weed_pose/weights/best.pt --image <png>
+"""
+import argparse
+
+import cv2
+import numpy as np
+
+STRIDES = (8, 16, 32)
+REG_MAX = 16
+NC = 2
+NAMES = ("sugar_beet", "weed")
+DEFAULT_CONF = (0.55, 0.55)
+_BINS = np.arange(REG_MAX, dtype=np.float32)[None, :, None]
+
+
+def _sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def _deq(a, qp):
+    return a.astype(np.float32) if qp is None else (a.astype(np.float32) - qp[1]) * qp[0]
+
+
+def decode(outs, conf=DEFAULT_CONF, iou=0.7, max_det=300, qparams=None):
+    n = len(STRIDES)
+    conf = np.broadcast_to(np.asarray(conf, np.float32), (NC,))
+    logit = np.log(conf / (1 - conf))
+    qp = qparams if qparams is not None else [None] * (3 * n)
+    boxes, scores, classes, kpts = [], [], [], []
+    for i, s in enumerate(STRIDES):
+        bx, cl, kp = outs[i][0], outs[n + i][0], outs[2 * n + i][0]
+        qb, qc, qk = qp[i], qp[n + i], qp[2 * n + i]
+        h, w = cl.shape[1:]
+        cl = cl.reshape(NC, -1)
+        # threshold each class in its native domain (int8 or float)
+        if qc is None:
+            keep = (cl > logit[:, None]).any(0)
+        else:  # integer q > t  <=>  q > floor(t): compare in int8, no float upcast
+            thr = np.clip(np.floor(logit / qc[0] + qc[1]), -128, 127).astype(cl.dtype)
+            keep = (cl[0] > thr[0]) | (cl[1] > thr[1]) if NC == 2 else (cl > thr[:, None]).any(0)
+        if not keep.any():
+            continue
+        idx = np.flatnonzero(keep)
+        p = _sigmoid(_deq(cl[:, idx], qc))
+        c = p.argmax(0)
+        sc = p[c, np.arange(len(idx))]
+        ok = sc > conf[c]
+        idx, c, sc = idx[ok], c[ok], sc[ok]
+        if not len(idx):
+            continue
+        gy, gx = np.divmod(idx, w)
+        dfl = _deq(bx.reshape(4, REG_MAX, -1)[:, :, idx], qb)
+        dfl = np.exp(dfl - dfl.max(1, keepdims=True))
+        dist = (dfl / dfl.sum(1, keepdims=True) * _BINS).sum(1)  # [4, n] l,t,r,b
+        ax, ay = gx + 0.5, gy + 0.5
+        boxes.append(np.stack([ax - dist[0], ay - dist[1], ax + dist[2], ay + dist[3]], 1) * s)
+        scores.append(sc)
+        classes.append(c)
+        k = _deq(kp.reshape(3, -1)[:, idx], qk)
+        kpts.append(np.stack([(k[0] * 2.0 + gx) * s, (k[1] * 2.0 + gy) * s, _sigmoid(k[2])], 1))
+    if not boxes:
+        return []
+    boxes, scores, classes, kpts = map(np.concatenate, (boxes, scores, classes, kpts))
+    # class-aware NMS (offset boxes per class, like Ultralytics)
+    off = boxes + classes[:, None] * 4096.0
+    xywh = np.c_[off[:, :2], off[:, 2:] - off[:, :2]]
+    keep = np.array(cv2.dnn.NMSBoxes(xywh.tolist(), scores.tolist(), float(conf.min()), iou, top_k=max_det)).reshape(-1)
+    return [(*boxes[i], scores[i], int(classes[i]), *kpts[i]) for i in keep]
+
+
+def fit_region(W, H, scale=None, cx=0.5, cy=0.5, imgsz=1024, align=16):
+    """Where a W x H video frame goes in the model input (imgsz = N for N x N, or (w, h)).
+
+    scale = model px per video px (None = fit the whole frame). Training plants are ~145 px
+    (sugar beet, median) and ~36 px (weed) across, so pick scale to bring the video's plants
+    to that size. If scale * frame > imgsz, a crop at relative position (cx, cy) is used;
+    if smaller, the frame is centred and padded. Output sizes are multiples of `align` (G2D).
+    Returns crop (x0, y0, cw, ch) in video px, out (w, h), pad (x, y), and per-axis scale.
+    Model -> video: xv = (x - pad_x) / sx + x0.
+    """
+    iw, ih = (imgsz, imgsz) if isinstance(imgsz, int) else imgsz
+    scale = min(iw / W, ih / H) if scale is None else scale
+    out_w = max(align, min(iw, int(round(min(W, iw / scale) * scale / align)) * align))
+    out_h = max(align, min(ih, int(round(min(H, ih / scale) * scale / align)) * align))
+    # use the whole axis when it fits (alignment rounding then nudges the scale slightly)
+    cw = W if W * scale <= iw else min(W, int(round(out_w / scale)))
+    ch = H if H * scale <= ih else min(H, int(round(out_h / scale)))
+    x0, y0 = int(round((W - cw) * cx)), int(round((H - ch) * cy))
+    return (x0, y0, cw, ch), (out_w, out_h), ((iw - out_w) // 2, (ih - out_h) // 2), (out_w / cw, out_h / ch)
+
+
+def qparams_from_ioparams(path):
+    """[(scale, offset)] in decode() output order, from the compiled model's ioparams.json."""
+    import json
+
+    m = {o["name"]: o for o in json.load(open(path))["outputs"]["output_list"]}
+    return [(m[f"{b}{i}"]["outputScale"], m[f"{b}{i}"]["offset"]) for b in ("box", "cls", "kpt") for i in range(len(STRIDES))]
+
+
+def preprocess(path, imgsz=1024):
+    bgr = cv2.imread(path)
+    bgr = cv2.resize(bgr, (imgsz, imgsz)) if bgr.shape[:2] != (imgsz, imgsz) else bgr
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32).transpose(2, 0, 1)[None] / 255.0
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--onnx", required=True)
+    ap.add_argument("--weights", required=True)
+    ap.add_argument("--image", required=True)
+    a = ap.parse_args()
+
+    import onnxruntime as ort
+    from ultralytics import YOLO
+
+    sess = ort.InferenceSession(a.onnx, providers=["CPUExecutionProvider"])
+    outs = sess.run(None, {"images": preprocess(a.image)})
+    ours = sorted(decode(outs, conf=0.25), key=lambda d: -d[4])
+
+    ref = YOLO(a.weights).predict(a.image, imgsz=1024, conf=0.25, iou=0.7, verbose=False)[0]
+    rb = ref.boxes.xyxy.cpu().numpy()
+    rk = ref.keypoints.xy.cpu().numpy()[:, 0]
+    print(f"ours: {len(ours)} detections   ultralytics: {len(rb)} detections")
+    if ours and len(rb):
+        ob = np.array([d[:4] for d in ours])
+        ok = np.array([d[6:8] for d in ours])
+        oc, rc = (ob[:, :2] + ob[:, 2:]) / 2, (rb[:, :2] + rb[:, 2:]) / 2
+        j = np.linalg.norm(oc[:, None] - rc[None], axis=2).argmin(1)
+        print(f"max box corner diff: {np.abs(ob - rb[j]).max():.3f}px   max aim-point diff: {np.abs(ok - rk[j]).max():.3f}px")
+        for d in ours[:5]:
+            print(f"  {NAMES[d[5]]:<10} {d[4]:.2f}  box=({d[0]:.0f},{d[1]:.0f},{d[2]:.0f},{d[3]:.0f})  aim=({d[6]:.1f},{d[7]:.1f})")
