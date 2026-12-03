@@ -1,15 +1,19 @@
-# Creates the demo's Python environment the first time bacnet-mcp.service starts
-# (see bacnet-mcp.service.d/10-bacnet-demo-setup.conf). Skipped once .venv exists.
+# Sets up what the demo needs the first time bacnet-mcp.service starts (see
+# bacnet-mcp.service.d/10-bacnet-demo-setup.conf): the LLM and the Python environment.
+# Skipped once both are there.
 [Unit]
-Description=Python environment for the Agentic AI Network Monitoring demo (first start only)
+Description=LLM and Python environment for the Agentic AI Network Monitoring demo (first start only)
 Wants=network-online.target
 After=network-online.target
-ConditionPathExists=!/usr/share/dm-agentic-ai-network-management/.venv/bin/python
+# Runs if either is missing ("|" makes these conditions OR instead of AND)
+ConditionPathExists=|!/usr/share/dm-agentic-ai-network-management/.venv/bin/python
+ConditionPathExists=|!/usr/share/llm/Qwen2.5-7B-Instruct/model.dvm
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# uv keeps its CPython and cache under root's home, as for the eIQ AAF Connector
+# uv and Hugging Face keep their caches under root's home, as for the eIQ AAF Connector
 Environment=HOME=/root
 ExecStart=/usr/bin/bacnet-demo-setup
-TimeoutStartSec=1800
+# downloading the 10.5 GB model can take a long time on a slow connection
+TimeoutStartSec=4h

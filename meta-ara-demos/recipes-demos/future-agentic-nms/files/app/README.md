@@ -157,7 +157,10 @@ $ fetch_models --repo-id nxp/Qwen2.5-7B-Instruct-Ara240
 ### 3.3 Run the eIQ AAF Connector
 
 1. Install the deb package
-2. Set model to enable in server configuration file *server_config.json*
+2. Optional: `start-demo.sh` (section 3.4) asks the connector to load Qwen2.5-7B-Instruct
+   through its API (`POST /v1/models`) when the connector has not loaded it, so
+   *server_config.json* can stay as installed, with all models disabled. To have the
+   connector load the model by itself at start-up instead, enable it in the file:
 
     ```
     vi /usr/share/eiq/aaf-connector/server_config.json 
@@ -193,18 +196,21 @@ $ fetch_models --repo-id nxp/Qwen2.5-7B-Instruct-Ara240
 
 ### 3.4 Run Agentic Network Management System 
 
-The simplest way is the start script. It waits until the connector reports the model as
-ready on the Ara240 (`/v1/models` shows `"ready":true`), then starts the MCP server, waits
-for it to listen, and runs the web backend. Ctrl+C stops both:
+The simplest way is the start script. It waits until the connector answers, asks it to load
+Qwen2.5-7B-Instruct onto the Ara240 if it has not loaded it (`POST /v1/models`), and waits
+until `/v1/models/Qwen2.5-7B-Instruct` shows `"ready":true`. Then it starts the MCP server,
+waits for it to listen, and runs the web backend. Ctrl+C stops both. The model files must be
+on the board (section 3.2); the script says so if they are not:
 ```bash
 cd <project>
 uv sync
 ./start-demo.sh
 ```
 This also works when the connector runs as the `eiq-aaf-connector` systemd service, which
-takes a minute or more after boot to load the model. Override the connector address with
-`CONNECTOR_URL` (default `http://127.0.0.1:8000`) and the wait limit with `CONNECTOR_TIMEOUT`
-(default 600 seconds).
+takes a minute or more after boot to start (and to load the model, if it is enabled in its
+configuration). Override the connector address with `CONNECTOR_URL` (default
+`http://127.0.0.1:8000`), the wait limit with `CONNECTOR_TIMEOUT` (default 600 seconds) and
+the model with `LLM_MODEL` (default `Qwen2.5-7B-Instruct`, files in `/usr/share/llm/<model>`).
 
 To start the demo automatically at boot, install the two systemd services in `systemd/`
 (they assume the project is at `/usr/share/dm-agentic-ai-network-management`; edit the paths
@@ -215,8 +221,8 @@ systemctl daemon-reload
 systemctl enable --now eiq-aaf-connector.service bacnet-mcp.service bacnet-backend.service
 ```
 `bacnet-mcp` starts the MCP server. `bacnet-backend` starts after it and after the
-connector, and waits (`start-demo.sh --wait-connector`) until the model is ready before
-running the web backend. Follow progress with `journalctl -fu bacnet-backend`, and use
+connector, and has the model loaded (`start-demo.sh --wait-connector`) before running the
+web backend. Follow progress with `journalctl -fu bacnet-backend`, and use
 `systemctl restart bacnet-backend` to restart the demo without reloading the model.
 Stop the services before running `start-demo.sh` by hand, as both use ports 8080 and 8081.
 

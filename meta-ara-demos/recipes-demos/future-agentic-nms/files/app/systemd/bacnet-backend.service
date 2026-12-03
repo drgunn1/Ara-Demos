@@ -1,6 +1,6 @@
 # Web backend and dashboard (port 8080) for the Agentic Network Management demo.
 # Starts after the MCP server, and only once the eIQ AAF Connector reports its
-# model ready on the Ara240. Install: see README section 3.4.
+# model loaded on the Ara240 (start-demo.sh loads it). Install: see README section 3.4.
 [Unit]
 Description=BACnet Agentic Network Management dashboard and agent
 Requires=bacnet-mcp.service
@@ -14,7 +14,8 @@ Wants=eiq-aaf-connector.service
 Type=simple
 WorkingDirectory=/usr/share/dm-agentic-ai-network-management
 Environment=PYTHONUNBUFFERED=1
-# Wait (up to 10 minutes) until the connector's /v1/models shows the model ready
+# Wait (up to 10 minutes) for the connector, have it load the model if it has
+# not, and wait until the model is ready
 ExecStartPre=/usr/share/dm-agentic-ai-network-management/start-demo.sh --wait-connector
 ExecStart=/usr/share/dm-agentic-ai-network-management/.venv/bin/python web/backend.py
 TimeoutStartSec=660

@@ -2,9 +2,11 @@
 # Copyright 2026 NXP
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Start the Agentic Network Management demo once the eIQ AAF Connector has
-# finished loading its model onto the Ara240:
-#   1. wait until the connector's /v1/models reports every model ready
+# Start the Agentic Network Management demo once the eIQ AAF Connector has its
+# model loaded onto the Ara240:
+#   1. wait until the connector answers, ask it to load the demo's model if it
+#      has not (POST /v1/models; NXP's server_config.json can keep all models
+#      disabled), and wait until the model is ready
 #   2. start the MCP server and wait until it accepts connections
 #   3. run the web backend in the foreground (Ctrl+C stops both)
 #
@@ -13,6 +15,8 @@
 # Environment overrides:
 #   CONNECTOR_URL      connector base URL     (default http://127.0.0.1:8000)
 #   CONNECTOR_TIMEOUT  seconds to wait for it (default 600)
+#   LLM_MODEL          model to load          (default Qwen2.5-7B-Instruct)
+#   LLM_DIR            where its files are    (default /usr/share/llm/$LLM_MODEL)
 #   MCP_PORT           MCP server port        (default 8081)
 
 set -u
@@ -20,7 +24,12 @@ cd "$(dirname "$0")" || exit 1
 
 CONNECTOR_URL=${CONNECTOR_URL:-http://127.0.0.1:8000}
 CONNECTOR_TIMEOUT=${CONNECTOR_TIMEOUT:-600}
+LLM_MODEL=${LLM_MODEL:-Qwen2.5-7B-Instruct}
+LLM_DIR=${LLM_DIR:-/usr/share/llm/$LLM_MODEL}
 MCP_PORT=${MCP_PORT:-8081}
+# How the connector should load the model (its server_config.json entry for it)
+LLM_LOAD_REQUEST='{"name": "'"$LLM_MODEL"'", "description": "Qwen2.5 7B Instruct Unimodal model",
+ "type": "text", "tool_calling": "native", "max_prompt_size": 2047, "enabled": true}'
 
 # A manual run would fight the systemd services over ports 8080/8081.
 if [ "${1:-}" != "--wait-connector" ] && [ -z "${INVOCATION_ID:-}" ]; then
@@ -35,33 +44,57 @@ if [ "${1:-}" != "--wait-connector" ] && [ -z "${INVOCATION_ID:-}" ]; then
     done
 fi
 
-# True when the connector answers and no model is still loading.
-connector_ready() {
-    body=$(curl -sf --max-time 5 "$CONNECTOR_URL/v1/models") || return 1
-    case $body in
-        *'"ready":true'*) case $body in *'"ready":false'*) return 1 ;; esac; return 0 ;;
+if [ ! -f "$LLM_DIR/model.dvm" ]; then
+    echo "[!] The model $LLM_MODEL is not on this board ($LLM_DIR/model.dvm is missing)."
+    echo "    Download it with:  bacnet-demo-setup"
+    echo "    (or: ara2-fetch-models --repo-id nxp/$LLM_MODEL-Ara240)"
+    exit 1
+fi
+
+# Where the model is in the connector: ready, loading, absent (not loaded),
+# or down (the connector does not answer).
+model_state() {
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$CONNECTOR_URL/v1/models/$LLM_MODEL")
+    case $code in
+        200) case $(curl -s --max-time 5 "$CONNECTOR_URL/v1/models/$LLM_MODEL") in
+                 *'"ready":true'*) echo ready ;;
+                 *) echo loading ;;
+             esac ;;
+        404) echo absent ;;
+        *)   echo down ;;
     esac
-    return 1
 }
 
-echo "[*] Waiting for the eIQ AAF Connector at $CONNECTOR_URL to finish loading the model..."
+echo "[*] Waiting for the eIQ AAF Connector at $CONNECTOR_URL to have $LLM_MODEL ready..."
 start=$(date +%s)
-until connector_ready; do
+while :; do
+    state=$(model_state)
+    [ "$state" = ready ] && break
+    if [ "$state" = absent ]; then
+        # The connector is up without the model: load it (the connector
+        # answers 202 and loads in the background, 1 to 3 minutes)
+        echo "[*] Asking the connector to load $LLM_MODEL onto the Ara240..."
+        curl -s -o /dev/null --max-time 10 -X POST -H 'Content-Type: application/json' \
+            -d "$LLM_LOAD_REQUEST" "$CONNECTOR_URL/v1/models"
+    fi
     waited=$(( $(date +%s) - start ))
     if [ "$waited" -ge "$CONNECTOR_TIMEOUT" ]; then
-        echo "[!] Connector not ready after ${waited}s."
+        echo "[!] $LLM_MODEL not ready after ${waited}s (connector: $state)."
         echo "    Check it with: systemctl status eiq-aaf-connector; journalctl -u eiq-aaf-connector -b"
         exit 1
     fi
-    state=$(systemctl is-active eiq-aaf-connector 2>/dev/null || true)
+    case $state in
+        down)    what="waiting for the connector ($(systemctl is-active eiq-aaf-connector 2>/dev/null || echo 'not a service'))" ;;
+        *)       what="loading $LLM_MODEL" ;;
+    esac
     if [ -t 1 ]; then
-        printf '\r    %4ds elapsed (service: %s)   ' "$waited" "${state:-not a service}"
+        printf '\r    %4ds elapsed: %s   ' "$waited" "$what"
     elif [ $((waited % 10)) -lt 2 ]; then
-        echo "    ${waited}s elapsed (service: ${state:-not a service})"
+        echo "    ${waited}s elapsed: $what"
     fi
     sleep 2
 done
-printf '\r[✓] Connector ready after %ss                              \n' "$(( $(date +%s) - start ))"
+printf '\r[✓] %s ready after %ss                                        \n' "$LLM_MODEL" "$(( $(date +%s) - start ))"
 
 # --wait-connector: only wait (used by the bacnet-backend systemd service)
 [ "${1:-}" = "--wait-connector" ] && exit 0

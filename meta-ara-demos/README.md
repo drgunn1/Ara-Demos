@@ -78,20 +78,29 @@ It analyzes BACnet captures (`*.pcap`, `*.pcapng`, `*.cap`) placed in its `pcap_
 shows anomalies on a dashboard at `http://<board>:8080`, and has an AI agent that answers
 questions about them, running Qwen2.5-7B-Instruct on the Ara240 through the eIQ AAF Connector.
 
-The demo's Python packages (google-adk, litellm, fastmcp, scapy and about 170 dependencies,
-pinned in `uv.lock`) are installed on the board with `uv` the first time it starts, as NXP's
-connector does for its own environment. So the first start needs internet access.
+Two things are downloaded on the board the first time the demo starts, so that start needs
+internet access:
+
+* the LLM, Qwen2.5-7B-Instruct for the Ara240 (about 10.5 GB, so 12 GB free), with NXP's
+  `ara2-fetch-models --repo-id nxp/Qwen2.5-7B-Instruct-Ara240` into
+  `/usr/share/llm/Qwen2.5-7B-Instruct`;
+* the demo's Python packages (google-adk, litellm, fastmcp, scapy and about 170 dependencies,
+  pinned in `uv.lock`), with `uv`, as NXP's connector does for its own environment.
 
 First start on a new image:
 
 ```sh
 /usr/share/eiq/aaf-connector/install.sh   # the connector, its service and uv (NXP, once)
-bacnet-demo-setup                         # the demo's Python environment (once, or automatic)
+bacnet-demo-setup                         # the LLM and the Python environment (once, or automatic)
 systemctl enable --now bacnet-backend     # start the demo now and at every boot
 ```
 
-`bacnet-backend.service` waits until the connector has loaded the model (1 to 3 minutes after
-boot) and starts `bacnet-mcp.service` first, which runs `bacnet-demo-setup` if it has not run yet.
+The connector's `server_config.json` stays as NXP ships it, with every model disabled: when the
+demo starts, `start-demo.sh` asks the connector to load Qwen2.5-7B-Instruct through its API
+(`POST /v1/models`) and waits until it is ready (1 to 3 minutes). `bacnet-backend.service` does
+this before starting the dashboard, and starts `bacnet-mcp.service` first, which runs
+`bacnet-demo-setup` if the LLM or the Python environment is missing. `bacnet-demo-setup` skips
+what is already there; `bacnet-demo-setup --force` recreates the Python environment.
 To see the debug messages, run the demo from a console instead:
 `/usr/share/dm-agentic-ai-network-management/start-demo.sh`.
 

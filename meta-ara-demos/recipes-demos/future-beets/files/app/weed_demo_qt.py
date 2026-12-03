@@ -407,13 +407,22 @@ class Window(QWidget):
             bl.addWidget(b)
         demo.paused_label = QLabel("PAUSED")
         demo.paused_label.setStyleSheet(f"color:#ffd60a; font-size:28px; font-weight:800; padding-left:12px;")
+        # keep its space while hidden: showing it must not widen the row, because a fullscreen
+        # Wayland window that asks to grow past the screen is disconnected by Weston (crash on pause)
+        sp = demo.paused_label.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)
+        demo.paused_label.setSizePolicy(sp)
         bl.addWidget(demo.paused_label)
         bl.addStretch(1)
         src_lab = QLabel("Source")
         src_lab.setStyleSheet("color:#a9b3b8; font-size:20px; font-weight:600;")
         bl.addWidget(src_lab)
         self.src = QComboBox()
-        self.src.setMinimumWidth(560)
+        # sized by the layout, not by the longest entry (long clip or camera names must not
+        # push the window past the screen width)
+        self.src.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.src.setMinimumContentsLength(12)  # row minimum ~1840 px of the 1920 px screen
+        self.src.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.src.setStyleSheet(
             "QComboBox{background:#2b3236; color:white; font-size:19px; border:2px solid #3a4348; border-radius:10px;"
             " padding:12px 16px;} QComboBox:hover{border-color:%s;}"

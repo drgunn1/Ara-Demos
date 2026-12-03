@@ -10,7 +10,7 @@ SECTION = "demos"
 LICENSE = "BSD-3-Clause"
 LIC_FILES_CHKSUM = "file://app/LICENSE.txt;md5=e64b9bfbfaa0eb120370bd623062039d"
 
-# files/app is commit 41b76e1 of branch bacnet-demo-improvements in
+# files/app is commit 61ea975 of branch bacnet-demo-improvements in
 # github.com/drgunn1/dm-agentic-ai-network-management (git archive, without tests/ and the
 # README screenshot). Refresh it from a newer commit the same way.
 SRC_URI = " \

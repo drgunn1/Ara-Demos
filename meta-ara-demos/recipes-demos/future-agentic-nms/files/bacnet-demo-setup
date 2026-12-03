@@ -1,36 +1,79 @@
 #!/bin/sh
-# Create the Python environment (.venv) of the Future/NXP Agentic AI Network Monitoring
-# demo from its uv.lock. Needs internet access once (uv downloads CPython 3.13.9 and the
-# packages); after that the demo runs offline.
+# One-time setup of the Future/NXP Agentic AI Network Monitoring demo; does only what is
+# missing:
+#   1. the LLM the agent uses (Qwen2.5-7B-Instruct for the Ara240, about 10.5 GB), downloaded
+#      with NXP's ara2-fetch-models into /usr/share/llm/Qwen2.5-7B-Instruct
+#   2. the demo's Python environment (.venv), created from its uv.lock
+# Both need internet access once; after that the demo runs offline. The connector's
+# server_config.json is left as NXP ships it: the demo asks the connector to load the model
+# when it starts (start-demo.sh).
 #
-#   bacnet-demo-setup           create .venv if it is missing
-#   bacnet-demo-setup --force   recreate it
+#   bacnet-demo-setup           set up whatever is missing
+#   bacnet-demo-setup --force   also recreate .venv (the model is kept)
 #
-# bacnet-mcp.service runs this automatically (through bacnet-demo-setup.service) the
-# first time it starts.
+# bacnet-mcp.service runs this automatically (through bacnet-demo-setup.service) when
+# either part is missing.
 
-APPDIR=/usr/share/dm-agentic-ai-network-management
+APPDIR=${APPDIR:-/usr/share/dm-agentic-ai-network-management}
+MODEL_REPO=${MODEL_REPO:-nxp/Qwen2.5-7B-Instruct-Ara240}
+MODEL_DIR=${MODEL_DIR:-/usr/share/llm/Qwen2.5-7B-Instruct}
+MODEL_GB=12        # free space needed for the download (model.dvm is 10.5 GB)
 CONNECTOR_INSTALL=/usr/share/eiq/aaf-connector/install.sh
 
-if [ "$1" != "--force" ] && [ -x "$APPDIR/.venv/bin/python" ]; then
-    echo "The demo's Python environment is already set up ($APPDIR/.venv)."
-    exit 0
+FORCE=0
+[ "$1" = "--force" ] && FORCE=1
+
+# --- 1. The LLM --------------------------------------------------------------------------
+# Hugging Face moves each file into place only once it is fully downloaded, so model.dvm
+# being there means the weights are complete.
+if [ -f "$MODEL_DIR/model.dvm" ] && [ -f "$MODEL_DIR/generation_config.json" ]; then
+    echo "LLM: $MODEL_DIR is already downloaded."
+else
+    if ! command -v ara2-fetch-models >/dev/null 2>&1; then
+        echo "LLM: ara2-fetch-models is missing (package imx-nxp-ara2), cannot download $MODEL_REPO." >&2
+        exit 1
+    fi
+    mkdir -p "$MODEL_DIR"
+    free_kb=$(df -Pk "$MODEL_DIR" | awk 'NR==2 {print $4}')
+    have_kb=$(du -sk "$MODEL_DIR" 2>/dev/null | awk '{print $1}')
+    # a resumed download only needs what is not there yet
+    if [ $((free_kb + have_kb)) -lt $((MODEL_GB * 1024 * 1024)) ]; then
+        echo "LLM: not enough space for $MODEL_REPO: it needs about $MODEL_GB GB," \
+             "$((free_kb / 1024 / 1024)) GB free on $(df -P "$MODEL_DIR" | awk 'NR==2 {print $6}')." >&2
+        exit 1
+    fi
+    echo "LLM: downloading $MODEL_REPO to $MODEL_DIR (about 10.5 GB; an interrupted download resumes)..."
+    if ! ara2-fetch-models --repo-id "$MODEL_REPO"; then
+        echo "LLM: download failed; check the network connection and run bacnet-demo-setup again." >&2
+        exit 1
+    fi
+    if [ ! -f "$MODEL_DIR/model.dvm" ]; then
+        echo "LLM: download finished but $MODEL_DIR/model.dvm is missing." >&2
+        exit 1
+    fi
 fi
 
-if ! command -v uv >/dev/null 2>&1; then
-    echo "uv is not installed. Set up the eIQ AAF Connector first (it installs uv):" >&2
-    echo "    $CONNECTOR_INSTALL" >&2
-    exit 1
+# --- 2. The Python environment -----------------------------------------------------------
+if [ "$FORCE" = 0 ] && [ -x "$APPDIR/.venv/bin/python" ]; then
+    echo "Python: $APPDIR/.venv is already set up."
+else
+    if ! command -v uv >/dev/null 2>&1; then
+        echo "Python: uv is not installed. Set up the eIQ AAF Connector first (it installs uv):" >&2
+        echo "    $CONNECTOR_INSTALL" >&2
+        exit 1
+    fi
+    cd "$APPDIR" || exit 1
+    [ "$FORCE" = 1 ] && rm -rf .venv
+    echo "Python: creating $APPDIR/.venv from uv.lock (needs internet; can take several minutes)..."
+    # --frozen: install exactly what uv.lock pins, never re-resolve
+    if ! uv sync --frozen --no-dev; then
+        echo "Python: setup failed; check the network connection and run bacnet-demo-setup again." >&2
+        rm -rf .venv
+        exit 1
+    fi
 fi
 
-cd "$APPDIR" || exit 1
-[ "$1" = "--force" ] && rm -rf .venv
-
-echo "Creating $APPDIR/.venv from uv.lock (needs internet; can take several minutes)..."
-# --frozen: install exactly what uv.lock pins, never re-resolve
-if ! uv sync --frozen --no-dev; then
-    echo "Setup failed; check the network connection and run bacnet-demo-setup again." >&2
-    rm -rf .venv
-    exit 1
+if ! systemctl cat eiq-aaf-connector.service >/dev/null 2>&1; then
+    echo "Note: eiq-aaf-connector.service does not exist yet; run $CONNECTOR_INSTALL to set up the connector."
 fi
 echo "Done. Start the demo with:  systemctl start bacnet-backend   (or $APPDIR/start-demo.sh)"
