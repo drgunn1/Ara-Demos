@@ -1,2 +1,173 @@
 # Ara-Demos
-Variety of demos related to running AI models on the ARA240
+
+**Edge AI demos for the Kinara Ara240 DNPU on NXP i.MX95, packaged as a Yocto layer.**
+
+![Platform](https://img.shields.io/badge/SoC-NXP_i.MX95-blue)
+![Accelerator](https://img.shields.io/badge/NPU-Kinara_Ara240-orange)
+![Board](https://img.shields.io/badge/Board-FRDM--IMX95--PRO-blue)
+![Yocto](https://img.shields.io/badge/Yocto-wrynose-purple)
+![BSP](https://img.shields.io/badge/BSP-imx--yocto--bsp_6.18.37--2.1.0-purple)
+
+This repository holds `meta-ara-demos`, a Yocto layer with two ready-to-build demos. One runs computer
+vision on the Ara240 and the other runs a generative AI agent on it. Add the layer to an i.MX BSP build and
+each demo installs as a package with its own command and systemd service.
+
+| | Demo | AI workload | What it shows |
+|---|---|---|---|
+| 🌱 | [**Future Beets the weeds**](#-future-beets-the-weeds) | YOLO11s-pose, int8, 1024×576 | Real-time precision agriculture: finds sugar beets and weeds in video and gives a laser aim point for each weed |
+| 🛡️ | [**Agentic AI Network Monitoring System**](#%EF%B8%8F-futurenxp-agentic-ai-network-monitoring-system) | Qwen2.5-7B-Instruct LLM + MCP tools | Building-automation security: detects BACnet network anomalies and lets you ask an AI agent about them in plain language |
+
+---
+
+## 🌱 Future Beets the weeds
+
+A Qt (PySide6) application for laser weeding. A fine-tuned **YOLO11s-pose** model finds sugar beets and
+weeds in each frame and returns a laser **aim point** on every weed.
+
+```mermaid
+flowchart LR
+    SRC["Video source<br/>MP4 · USB UVC · MIPI OS08A20"] --> DEC["Decode<br/>VPU / ISP"]
+    DEC --> G2D["Scale to 1024×576<br/>G2D"]
+    G2D --> NPU["YOLO11s-pose<br/>Ara240 via NNStreamer"]
+    NPU --> AIM["Beet / weed boxes<br/>+ laser aim points"]
+    AIM --> UI["Qt window<br/>waylandsink + stats panel"]
+```
+
+**Highlights**
+
+- **Accelerated end to end:** the VPU decodes, the G2D scales, the Ara240 runs inference and Wayland
+  displays the result.
+- **Low latency:** about 45–58 ms from camera capture to aim point with an OS08A20 at 60 fps, and about
+  40 ms headless. The model takes about 10.8 ms on the NPU.
+- **Zero-copy host path:** the model takes interleaved RGB (HWC) input and transposes it on the NPU, so the
+  host only quantises to int8 (about 1.5 ms).
+- **Flexible sources:** bundled PhenoBench clips, any video file, USB webcams, or MIPI cameras through
+  libcamera and the i.MX95 Neo ISP.
+- **Headless mode** keeps inference and statistics running without drawing video. Use it for benchmarking.
+
+**Run it**
+
+```sh
+future-beets                          # full screen on the Weston display
+future-beets --windowed               # in a window
+future-beets --headless               # inference + stats only
+systemctl enable --now future-beets   # start now and at every boot
+```
+
+Keys: <kbd>Space</kbd>/<kbd>P</kbd> play/pause · <kbd>W</kbd> boxes · <kbd>H</kbd> headless ·
+<kbd>I</kbd> info · <kbd>Esc</kbd>/<kbd>Q</kbd> close.
+
+📦 Packages: `future-beets`, `future-beets-model`, `future-beets-videos` → `/opt/ara-demos/future-beets/`
+
+---
+
+## 🛡️ Future/NXP Agentic AI Network Monitoring System
+
+This demo is NXP's *dm-agentic-ai-network-management* with extensions from Future Electronics. It analyses
+**BACnet** building-automation traffic, flags anomalies on a web dashboard, and includes an **AI agent**
+that answers questions about the network. The agent runs **Qwen2.5-7B-Instruct entirely on the Ara240**,
+with no cloud service involved.
+
+```mermaid
+flowchart LR
+    CAP["Live capture<br/>dumpcap (optional)"] --> PCAP["pcap_files/"]
+    PCAP --> MON["PCAP monitor<br/>BACnet decoder"]
+    MON --> DB[("SQLite<br/>devices + anomalies")]
+    DB <--> MCP["MCP server<br/>:8081"]
+    MCP <--> AGENT["AI agent · Google ADK<br/>Qwen2.5-7B on Ara240"]
+    AGENT <--> WEB["Web dashboard<br/>:8080"]
+    MON -- alerts --> WEB
+```
+
+**Highlights**
+
+- **50+ anomaly types** across addressing, transactions, security, traffic, network and link layers.
+  Examples include duplicate IPs, password brute-forcing, cleartext passwords, BBMD reconnaissance,
+  broadcast storms and routing loops. Each detector returns a recommended action.
+- **Protocol coverage:** BACnet/IP on any UDP port, including BBMD Forwarded-NPDUs, plus BACnet/Ethernet and
+  MS/TP. Captures are streamed and decoded in parallel, so large files are supported.
+- **Natural-language agent:** ask questions such as *"Are there any security issues I should worry about?"*,
+  *"Give me details on device 3001"* or *"Start the packet capture"*. The agent answers through MCP tools.
+- **Live capture service** rotates a new capture file every 5 minutes and passes each file to the analyser.
+
+**Run it** (needs internet access the first time to download the model, about 10.5 GB, and the Python packages)
+
+```sh
+/usr/share/eiq/aaf-connector/install.sh   # eIQ AAF Connector + uv (once)
+bacnet-demo-setup                         # LLM + Python environment (once)
+systemctl enable --now bacnet-backend     # start now and at every boot
+```
+
+Then open **`http://<board-ip>:8080`**.
+
+📦 Packages: `future-agentic-nms`, `future-agentic-nms-capture` → `/usr/share/dm-agentic-ai-network-management/`
+
+---
+
+## 🔧 Getting started
+
+### Hardware
+
+- NXP **FRDM-IMX95-PRO** (tested) with a **Kinara Ara240** DNPU
+- Optional cameras for Future Beets: any USB UVC webcam, or a MIPI **OS08A20** (boot with
+  `imx95-19x19-frdm-pro-os08a20-isp.dtb`)
+
+### Build
+
+```sh
+cd ~/imx-yocto-bsp-6.18.37_2.1.0
+source setup-environment bld-xwayland-imx95
+bitbake-layers add-layer ../sources/meta-ara-demos
+```
+
+Add the demos you want to `conf/local.conf`:
+
+```
+IMAGE_INSTALL:append = " future-beets"
+IMAGE_INSTALL:append = " future-agentic-nms"
+```
+
+Then build your image as usual, or build a single package with `bitbake future-beets`.
+
+The layer needs these layers from the i.MX BSP: **meta-qt6**, **meta-imx/meta-imx-ml**,
+**meta-freescale-ml**, **meta-imx/meta-imx-bsp** and **meta-freescale**.
+
+All services are installed but not enabled, so nothing starts at boot unless you enable it.
+
+---
+
+## 📁 Repository layout
+
+```
+meta-ara-demos/
+├── conf/layer.conf
+└── recipes-demos/
+    ├── future-beets/              # 🌱 weed-detection demo
+    │   ├── future-beets_1.0.bb
+    │   └── files/
+    │       ├── app/               # Qt app, GStreamer pipelines, launch scripts
+    │       ├── model/             # YOLO11s-pose compiled for the Ara240
+    │       └── videos/            # PhenoBench-derived demo clips
+    └── future-agentic-nms/        # 🛡️ BACnet agentic monitoring demo
+        ├── future-agentic-nms_1.0.bb
+        └── files/
+            ├── app/               # BACnet parser, MCP server, web dashboard, systemd units
+            └── bacnet-demo-setup  # one-time model + Python environment setup
+```
+
+📖 For full details on tuning, timing breakdowns, cameras, services and updating the NMS app sources, see
+[`meta-ara-demos/README.md`](meta-ara-demos/README.md).
+
+---
+
+## ⚖️ Licences
+
+| Component | Licence |
+|---|---|
+| Future Beets application | Proprietary ([LICENSE.txt](meta-ara-demos/recipes-demos/future-beets/files/LICENSE.txt)) |
+| Future Beets model | Trained with Ultralytics YOLO11 (**AGPL-3.0**) on PhenoBench (CC BY-SA 4.0). Check the Ultralytics licence before you ship it in a product. |
+| Future Beets videos | CC BY-SA 4.0 (derived from PhenoBench) |
+| Agentic NMS | BSD-3-Clause, NXP ([LICENSE.txt](meta-ara-demos/recipes-demos/future-agentic-nms/files/app/LICENSE.txt)). Python packages downloaded on the board have their own licences. |
+
+The Future Electronics logo is a trademark of Future Electronics. The NXP logo is a trademark of NXP.
+
