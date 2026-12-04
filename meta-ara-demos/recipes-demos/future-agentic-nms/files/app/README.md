@@ -258,6 +258,11 @@ journalctl -fu bacnet-capture        # one line per finished capture file
 On stop, the file in progress is moved into `pcap_files` too. To capture at every boot,
 `systemctl enable bacnet-capture`.
 
+The AI agent can turn capture on and off too, through the MCP tool `control_capture`
+(action `start`, `stop` or `status`), which starts and stops this service: ask it, for
+example, "Start the packet capture", "Is capture running?" or "Stop capturing". The MCP
+server must run as root for this (as `bacnet-mcp.service` does).
+
 Settings live in `/etc/default/bacnet-capture` (restart the service after changing them):
 
 | Setting | Default | Meaning |

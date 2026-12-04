@@ -110,13 +110,18 @@ Services (all installed, none enabled):
 * `bacnet-backend`: dashboard and agent (port 8080).
 * `bacnet-capture` (package `future-agentic-nms-capture`): live capture into `pcap_files/` with
   Wireshark's dumpcap, a new file every 5 minutes. Settings are in `/etc/default/bacnet-capture`.
+  The AI agent can start and stop it too ("Start the packet capture", "Is capture running?",
+  "Stop capturing").
 
 To have the image start the demo at boot, add `SYSTEMD_AUTO_ENABLE:future-agentic-nms = "enable"`
 to `conf/local.conf` (the setup above is still needed once).
 
-The application files in `recipes-demos/future-agentic-nms/files/app` are commit `41b76e1` of
+The application files in `recipes-demos/future-agentic-nms/files/app` are commit `f6319fd` of
 github.com/drgunn1/dm-agentic-ai-network-management (branch `bacnet-demo-improvements`). To update
-them, replace that folder with `git archive` of a newer commit (without `tests/`).
+them, replace that folder with `git archive` of a newer commit (without `tests/`). On Windows,
+run it as `git -c core.autocrlf=false archive ...`, or the files get CRLF line endings and the
+scripts fail on the board. If `LICENSE.txt` changes, update `LIC_FILES_CHKSUM`, and run
+`bitbake -c cleansstate future-agentic-nms` before building so the new files are used.
 
 ## Cameras
 

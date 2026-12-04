@@ -92,6 +92,14 @@ class DeviceDetailResponse(BaseModel):
     device: Optional[DeviceInfo] = None
     error_message: Optional[str] = None
 
+class CaptureResponse(BaseModel):
+    status: str
+    capturing: bool = False
+    message: str = ""
+    interface: Optional[str] = None
+    capture_files: int = 0
+    last_file: Optional[str] = None
+
 class ResolveAnomalyResponse(BaseModel):
     status: str
     anomaly_id: int
@@ -173,6 +181,102 @@ def get_device_details(instance_number: int) -> DeviceDetailResponse:
             status="error",
             error_message=f"Device instance {instance_number} not found",
         )
+
+
+# Live capture: bacnet-capture.service runs dumpcap and moves each finished
+# capture file into pcap_files, where the PCAP monitor analyzes it.
+CAPTURE_SERVICE = "bacnet-capture.service"
+CAPTURE_DEFAULTS = Path("/etc/default/bacnet-capture")
+PCAP_DIR = Path(__file__).parent.parent / "pcap_files"
+
+
+async def _systemctl(*args: str, timeout: float = 45) -> tuple[int, str]:
+    """Run systemctl, returning (exit code, output)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "systemctl", *args,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        return proc.returncode, out.decode(errors="replace").strip()
+    except FileNotFoundError:
+        return 127, "systemctl is not available"
+    except asyncio.TimeoutError:
+        proc.kill()
+        return 124, f"systemctl {' '.join(args)} timed out"
+
+
+def _capture_interface() -> str:
+    """CAPTURE_INTERFACE from /etc/default/bacnet-capture (default eth0)."""
+    try:
+        for line in CAPTURE_DEFAULTS.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("CAPTURE_INTERFACE="):
+                return line.split("=", 1)[1].strip().strip("'\"") or "eth0"
+    except OSError:
+        pass
+    return "eth0"
+
+
+async def _capture_state(message: str, status: str = "success") -> CaptureResponse:
+    _, state = await _systemctl("is-active", CAPTURE_SERVICE)
+    files = sorted(PCAP_DIR.glob("capture_*.pcapng"))
+    return CaptureResponse(
+        status=status,
+        capturing=state in ("active", "activating", "reloading"),
+        message=message,
+        interface=_capture_interface(),
+        capture_files=len(files),
+        last_file=files[-1].name if files else None,
+    )
+
+
+@mcp.tool()
+async def control_capture(action: str = "status") -> CaptureResponse:
+    """Turns live network capture to capture files on or off, or reports its state.
+
+    Args:
+        action: "start" (turn capture on), "stop" (turn it off) or "status".
+
+    Returns:
+        CaptureResponse: Whether capture is on, the interface and the capture files.
+    """
+    action = (action or "status").strip().lower()
+    action = {"on": "start", "enable": "start", "off": "stop", "disable": "stop"}.get(action, action)
+    logger.info(f"Tool: control_capture called with action={action}")
+    if action not in ("start", "stop", "status"):
+        return await _capture_state(f'Unknown action "{action}"; use start, stop or status.', "error")
+
+    code, _ = await _systemctl("cat", CAPTURE_SERVICE)
+    if code != 0:
+        return CaptureResponse(status="error", message=(
+            "Live capture is not installed on this gateway (bacnet-capture.service is missing)."))
+
+    _, state = await _systemctl("is-active", CAPTURE_SERVICE)
+    running = state in ("active", "activating", "reloading")
+    if action == "status":
+        return await _capture_state("Capture is on." if running else "Capture is off.")
+
+    if action == "start":
+        if running:
+            return await _capture_state("Capture was already on.")
+        await _systemctl("reset-failed", CAPTURE_SERVICE)
+        code, out = await _systemctl("start", CAPTURE_SERVICE)
+        if code == 0:
+            await asyncio.sleep(2)   # dumpcap exits at once on a bad interface or filter
+            _, state = await _systemctl("is-active", CAPTURE_SERVICE)
+        if code != 0 or state not in ("active", "activating"):
+            _, log = await _systemctl("status", "--no-pager", "-n", "3", CAPTURE_SERVICE)
+            last = log.splitlines()[-1] if log else out
+            return await _capture_state(f"Capture failed to start: {_clip(last, 160)}", "error")
+        return await _capture_state("Capture turned on. A new capture file is analyzed every few minutes.")
+
+    if not running:
+        return await _capture_state("Capture was already off.")
+    # Stopping moves the file in progress into pcap_files, where it is analyzed
+    code, out = await _systemctl("stop", CAPTURE_SERVICE)
+    if code != 0:
+        return await _capture_state(f"Capture failed to stop: {_clip(out, 160)}", "error")
+    return await _capture_state("Capture turned off. The last capture file will be analyzed.")
 
 
 # Run the server

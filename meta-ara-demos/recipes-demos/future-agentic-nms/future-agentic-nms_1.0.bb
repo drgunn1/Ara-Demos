@@ -8,9 +8,9 @@ HOMEPAGE = "https://github.com/nxp-appcodehub/dm-agentic-ai-network-management"
 SECTION = "demos"
 
 LICENSE = "BSD-3-Clause"
-LIC_FILES_CHKSUM = "file://app/LICENSE.txt;md5=e64b9bfbfaa0eb120370bd623062039d"
+LIC_FILES_CHKSUM = "file://app/LICENSE.txt;md5=04a5ce3ba80247b203d10c1cc15ee4e5"
 
-# files/app is commit 61ea975 of branch bacnet-demo-improvements in
+# files/app is commit f6319fd of branch bacnet-demo-improvements in
 # github.com/drgunn1/dm-agentic-ai-network-management (git archive, without tests/ and the
 # README screenshot). Refresh it from a newer commit the same way.
 SRC_URI = " \

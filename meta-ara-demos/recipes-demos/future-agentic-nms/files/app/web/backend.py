@@ -87,6 +87,26 @@ _PARTIAL_IMAGE_RE = re.compile(r'!(\[[^\]\n]*(\](\([^)\n]*)?)?)?$')
 _TOOL_CALL_RE = re.compile(r'<tool_call>.*?(</tool_call>|$)', re.S)
 # An unfinished "<tool_call" tag at the end of streamed text
 _PARTIAL_TOOL_RE = re.compile(r'<(t(o(o(l(_(c(a(l(l)?)?)?)?)?)?)?)?)?$')
+# The same call written as bare JSON: {"name": "control_capture", "arguments": {...}}
+_BARE_CALL_RE = re.compile(r'\{\s*"name"\s*:\s*"\w+"\s*,\s*"arguments"\s*:\s*\{[^{}]*\}\s*\}')
+# ... or as a line of its own in function form: control_capture("status")
+_FUNC_CALL_LINE_RE = re.compile(r'(?m)^[ \t]*`?[a-z]+_[a-z_]+\([^()\n]*\)`?[ \t]*(\n|$)')
+_PARTIAL_FUNC_CALL_LINE_RE = re.compile(
+    r'(?m)^[ \t]*`?(?:[a-z]+(?:_[a-z_]*(?:\([^()\n]*(?:\)`?[ \t]*)?)?)?)?$')
+# A call to one of the agent's own tools in function form anywhere in the text
+# (after an invented image, say), and the start of one at the end of streamed text
+_AGENT_TOOL_NAMES = r'(?:get_bacnet_anomalies|get_network_statistics|get_device_details|control_capture)'
+# (also with braces: control_capture{"action": "stop"})
+_FUNC_CALL_RE = re.compile(r'`?\b' + _AGENT_TOOL_NAMES +
+                           r'\s*(?:\([^()\n]*\)|\{[^{}\n]*\})`?')
+_PARTIAL_FUNC_CALL_RE = re.compile(
+    r'`?\b(?:g|ge|get|c|co|con|cont|contr|contro|control|'
+    r'(?:get|control)_[a-z_]*(?:\s*(?:\([^)\n]*|\{[^}\n]*))?)$')
+# A call the model left unfinished when its turn ended: control_capture({"action":
+_UNFINISHED_CALL_RE = re.compile(r'`?\b' + _AGENT_TOOL_NAMES + r'\s*(?:\([^)\n]*|\{[^}\n]*)$')
+# The start of such a call at the end of streamed text (held until it is complete)
+_PARTIAL_BARE_CALL_RE = re.compile(
+    r'\{\s*(?:"(?:n(?:a(?:m(?:e(?:"(?:\s*:(?:[^{}]|\{[^{}]*\}?)*)?)?)?)?)?)?)?$')
 # A reply that opens with an invented image often continues with a fragment about
 # it ("![](...) seems inappropriate here."): drop the image and that fragment
 _IMG = r'!\[[^\]\n]*\]\([^)\n]*\)'
@@ -102,6 +122,9 @@ _PARTIAL_FAKE_TURN_RE = re.compile(
 def clean_model_text(text: str) -> str:
     """Remove invented image links, tool-call markup, invented chat turns and a stray leading "!"."""
     text = _TOOL_CALL_RE.sub('', text)
+    text = _BARE_CALL_RE.sub('', text)
+    text = _FUNC_CALL_LINE_RE.sub('', text)
+    text = _FUNC_CALL_RE.sub('', text)
     text = _FAKE_TURN_RE.split(text, 1)[0]
     text = _LEAD_FRAGMENT_RE.sub('', text, count=1)
     text = _IMAGE_RE.sub('', text).lstrip()
@@ -126,7 +149,8 @@ class TurnCleaner:
     def feed(self, chunk: str) -> str:
         self.raw += chunk
         stable = self.raw
-        for pattern in (_PARTIAL_TOOL_RE, _PARTIAL_IMAGE_RE, _PARTIAL_FAKE_TURN_RE):
+        for pattern in (_PARTIAL_TOOL_RE, _PARTIAL_BARE_CALL_RE, _PARTIAL_FUNC_CALL_LINE_RE,
+                        _PARTIAL_FUNC_CALL_RE, _PARTIAL_IMAGE_RE, _PARTIAL_FAKE_TURN_RE):
             held = pattern.search(stable)
             if held:
                 stable = stable[:held.start()]
@@ -140,7 +164,7 @@ class TurnCleaner:
         return self._emit(stable)
 
     def finish(self) -> str:
-        return self._emit(self.raw)
+        return self._emit(_UNFINISHED_CALL_RE.sub('', self.raw))
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +176,8 @@ class TurnCleaner:
 # ---------------------------------------------------------------------------
 LLM_API_BASE = "http://127.0.0.1:8000/v1"
 LLM_MODEL = "Qwen2.5-7B-Instruct"
-AGENT_TOOLS = ("get_bacnet_anomalies", "get_network_statistics", "get_device_details")
+AGENT_TOOLS = ("get_bacnet_anomalies", "get_network_statistics", "get_device_details",
+               "control_capture")
 MAX_TURN_CHARS = 4000
 _RUNAWAY_RE = re.compile(r'data:image|base64,|\S{150,}')
 _TOOL_TEXT_RE = re.compile(r'(' + '|'.join(AGENT_TOOLS) + r')\s*([({][^\n]{0,80})?')
@@ -193,11 +218,39 @@ def find_tool_in_text(text: str):
         return (name, {"instance_number": int(nums[0])}) if nums else None
     if name == "get_bacnet_anomalies":
         return name, {"limit": int(nums[0]) if nums else 5}
+    if name == "control_capture":
+        act = re.search(r'start|stop|status', m.group(2) or "")
+        return name, {"action": act.group(0) if act else "status"}
     return name, {}
+
+
+# Requests to turn live capture (bacnet-capture.service) on or off, or about its state
+_CAPTURE_RE = re.compile(r'captur|sniff|packet log|traffic log|log ?file|logging|recording')
+_CAPTURE_OFF_RE = re.compile(r'\b(stop|off|disable|end|pause|halt)\b')
+_CAPTURE_ON_RE = re.compile(r'\b(start|on|enable|begin|resume)\b')
+_CAPTURE_STATUS_RE = re.compile(r'\bcapturing\b|captur\w*\s+(status|state|running|active)|'
+                                r'\b(is|are)\s+(we\s+|it\s+)?(still\s+)?(recording|logging)\b')
+
+
+def route_capture(question: str):
+    """control_capture for a request to turn capture on or off or ask about it, or None."""
+    q = question.lower()
+    if not _CAPTURE_RE.search(q):
+        return None
+    if _CAPTURE_OFF_RE.search(q):
+        return "control_capture", {"action": "stop"}
+    if _CAPTURE_ON_RE.search(q):
+        return "control_capture", {"action": "start"}
+    if _CAPTURE_STATUS_RE.search(q):
+        return "control_capture", {"action": "status"}
+    return None
 
 
 def route_question(question: str):
     """The tool a data question needs, from its words, as (name, args) or None."""
+    capture = route_capture(question)
+    if capture:
+        return capture
     q = question.lower()
     m = re.search(r'\b(?:device|instance|controller)\s*#?\s*(\d+)', q)
     if m:
@@ -214,7 +267,7 @@ def route_question(question: str):
 # to the operator exactly as stored; the model only adds a short comment.
 SUMMARY_PROMPT = (
     "You are a BACnet network security assistant on an edge gateway. The data below has "
-    "already been shown to the operator in full. Reply with at most two short sentences: "
+    "already been shown to the operator in full. Reply in English with at most two short sentences: "
     "what matters most and what to do first. Do not repeat the list, and do not quote "
     "numbers, addresses or device names. Never output images, links or tool calls."
 )
@@ -285,7 +338,24 @@ def render_tool_result(tool: str, result) -> Optional[str]:
         lines.append(f"- Last seen: {_when(d.get('last_seen'))}")
         lines.append(f"- Packets: {d.get('packet_count', 0)}")
         return "\n".join(lines)
+    if tool == "control_capture" and "capturing" in result:
+        msg = _md(result.get("message") or "")
+        if result.get("status") == "error" and not result.get("interface"):
+            return msg or "Live capture is not available."
+        state = "**on**" if result.get("capturing") else "**off**"
+        lines = [msg, "", f"- Live capture: {state}"]
+        if result.get("interface"):
+            lines.append(f"- Interface: `{_md(result['interface'])}`")
+        lines.append(f"- Capture files kept: {result.get('capture_files', 0)}")
+        if result.get("last_file"):
+            lines.append(f"- Latest file: `{_md(result['last_file'])}`")
+        return "\n".join(lines)
     return None
+
+
+async def _no_pieces():
+    return
+    yield
 
 
 async def stream_answer(question: str, tool: str, args: dict, result, prompt: str = ANSWER_PROMPT):
@@ -498,7 +568,12 @@ class AgentService:
                     yield out
                 turn_emitted = False
                 try:
-                    async for piece in stream_answer(query, name, args, result, SUMMARY_PROMPT):
+                    # Turning capture on or off, or an error such as an unknown
+                    # device, needs no comment from the model
+                    comment = name != "control_capture" and result.get("status") != "error"
+                    pieces = (stream_answer(query, name, args, result, SUMMARY_PROMPT)
+                              if comment else _no_pieces())
+                    async for piece in pieces:
                         out = emit(piece)
                         if out:
                             yield out
