@@ -165,6 +165,92 @@ class Ring:
         return _app.gst_app_src_push_buffer(gobject_ptr(appsrc), ptr)
 
 
+# ---- overlay image and display-sink stats, through ctypes ----
+# Both go through raw pointers and no PyGObject wrapper: a GdkPixbuf with a Python wrapper that
+# the display thread releases calls back into Python (PyGObject's toggle reference) while it
+# holds gdkpixbufoverlay's lock, and a Python thread that holds the GIL and waits for that lock
+# (set_property) deadlocks with it. ctypes calls also release the GIL.
+_gobject = C.CDLL("libgobject-2.0.so.0")
+_glib = C.CDLL("libglib-2.0.so.0")
+_pixbuf = None  # libgdk_pixbuf, loaded on first use
+_glib.g_bytes_new.argtypes = [C.c_void_p, C.c_size_t]
+_glib.g_bytes_new.restype = C.c_void_p
+_glib.g_bytes_unref.argtypes = [C.c_void_p]
+_gobject.g_object_unref.argtypes = [C.c_void_p]
+_gst.gst_structure_get_uint64.argtypes = [C.c_void_p, C.c_char_p, C.POINTER(C.c_uint64)]
+_gst.gst_structure_get_uint64.restype = C.c_int
+_gst.gst_structure_free.argtypes = [C.c_void_p]
+
+
+def set_overlay_image(element, rgba, width, height, stride, x=0, y=0, show_w=0, show_h=0):
+    """Hand an RGBA image (bytes-like, straight from memory) to gdkpixbufoverlay, placed at x, y
+    and shown show_w x show_h video pixels (0: its own size; larger: scaled up when blended).
+
+    Image, position and size go in one g_object_set call (no GIL, microseconds apart), so a frame
+    almost never sees a new image at the old position."""
+    global _pixbuf
+    if _pixbuf is None:
+        _pixbuf = C.CDLL("libgdk_pixbuf-2.0.so.0")
+        _pixbuf.gdk_pixbuf_new_from_bytes.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int]
+        _pixbuf.gdk_pixbuf_new_from_bytes.restype = C.c_void_p
+    arr = np.frombuffer(rgba, np.uint8)
+    gb = _glib.g_bytes_new(arr.ctypes.data, arr.nbytes)  # copies
+    pb = _pixbuf.gdk_pixbuf_new_from_bytes(gb, 0, 1, 8, width, height, stride)  # RGB colourspace, alpha
+    _glib.g_bytes_unref(gb)
+    # g_object_set is variadic: pointer arguments go in registers as usual on aarch64 / x86-64 Linux
+    _gobject.g_object_set(C.c_void_p(gobject_ptr(element)), b"pixbuf", C.c_void_p(pb),
+                          b"offset-x", C.c_int(x), b"offset-y", C.c_int(y),
+                          b"overlay-width", C.c_int(show_w), b"overlay-height", C.c_int(show_h), C.c_void_p(0))
+    _gobject.g_object_unref(pb)  # the element keeps its own reference
+
+
+def frames_rendered(sink):
+    """A GstBaseSink's count of rendered buffers (its "stats" property), or None."""
+    st = C.c_void_p()
+    _gobject.g_object_get(C.c_void_p(gobject_ptr(sink)), b"stats", C.byref(st), C.c_void_p(0))
+    if not st.value:
+        return None
+    n = C.c_uint64()
+    ok = _gst.gst_structure_get_uint64(st, b"rendered", C.byref(n))
+    _gst.gst_structure_free(st)
+    return n.value if ok else None
+
+
+# ---- holding and re-sending a frame from a pad probe (paused live camera) ----
+_gst.gst_buffer_copy_deep.argtypes = [C.c_void_p]
+_gst.gst_buffer_copy_deep.restype = C.c_void_p
+_gst.gst_mini_object_copy.argtypes = [C.c_void_p]
+_gst.gst_mini_object_copy.restype = C.c_void_p
+_PROBE_DATA_OFFSET = 16  # GstPadProbeInfo: type (4, padded to 8), id (8), data
+
+
+def probe_buffer_ptr(info):
+    """GstBuffer* a buffer probe is looking at (no Python wrapper, no extra reference)."""
+    ip = C.c_void_p.from_address(id(info) + _BOXED_PTR_OFFSET).value
+    return C.c_void_p.from_address(ip + _PROBE_DATA_OFFSET).value
+
+
+def copy_buffer_deep(ptr):
+    """A new GstBuffer with its own copy of the data (caller owns it: unref())."""
+    return _gst.gst_buffer_copy_deep(ptr)
+
+
+def unref(ptr):
+    _gst.gst_mini_object_unref(ptr)
+
+
+def replace_probe_buffer(info, src_ptr):
+    """In a buffer probe, send a copy of src_ptr (sharing its data) instead of the probed buffer,
+    with the probed buffer's timestamps (so a synchronised sink shows it now)."""
+    ip = C.c_void_p.from_address(id(info) + _BOXED_PTR_OFFSET).value
+    old = C.c_void_p.from_address(ip + _PROBE_DATA_OFFSET).value
+    new = _gst.gst_mini_object_copy(src_ptr)  # shallow: new metadata, same memory
+    for off in (_PTS_OFFSET, _PTS_OFFSET + 8, _PTS_OFFSET + 16):  # pts, dts, duration
+        C.c_uint64.from_address(new + off).value = C.c_uint64.from_address(old + off).value
+    C.c_void_p.from_address(ip + _PROBE_DATA_OFFSET).value = new
+    _gst.gst_mini_object_unref(old)
+
+
 def self_test():
     """Check the struct offsets against GStreamer on this platform."""
     import gi

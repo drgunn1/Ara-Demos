@@ -87,6 +87,7 @@ RDEPENDS:${PN} = " \
     python3-opencv \
     python3-pygobject \
     python3-pycairo \
+    gdk-pixbuf \
     python3-pyside6 \
     qtbase \
     qtbase-plugins \
@@ -97,7 +98,7 @@ RDEPENDS:${PN} = " \
     gstreamer1.0-plugins-base-app \
     gstreamer1.0-plugins-base-playback \
     gstreamer1.0-plugins-base-videoconvertscale \
-    gstreamer1.0-plugins-good-cairo \
+    gstreamer1.0-plugins-good-gdkpixbuf \
     gstreamer1.0-plugins-good-isomp4 \
     gstreamer1.0-plugins-good-jpeg \
     gstreamer1.0-plugins-good-multifile \

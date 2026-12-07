@@ -116,7 +116,7 @@ Services (all installed, none enabled):
 To have the image start the demo at boot, add `SYSTEMD_AUTO_ENABLE:future-agentic-nms = "enable"`
 to `conf/local.conf` (the setup above is still needed once).
 
-The application files in `recipes-demos/future-agentic-nms/files/app` are commit `f6319fd` of
+The application files in `recipes-demos/future-agentic-nms/files/app` are commit `70c2b24` of
 github.com/drgunn1/dm-agentic-ai-network-management (branch `bacnet-demo-improvements`). To update
 them, replace that folder with `git archive` of a newer commit (without `tests/`). On Windows,
 run it as `git -c core.autocrlf=false archive ...`, or the files get CRLF line endings and the

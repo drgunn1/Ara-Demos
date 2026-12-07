@@ -15,6 +15,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+import time
 import yaml
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -685,7 +686,7 @@ async def after_tool_callback(tool: str, args: dict, tool_context: str, tool_res
 
 async def initialize_agent():
     """Initialize the AI agent service with MCP Client."""
-    global agent_service, mcp_client, mcp_tasks
+    global agent_service, mcp_client, mcp_tasks, warmup_task
     
     # Load agent configuration from YAML
     agent_config = load_agent_config()
@@ -768,12 +769,13 @@ async def initialize_agent():
         )
         
         agent_service = AgentService(runner)
-        
-        # Run first query as set up 
-        async with agent_lock:
-            await agent_service.process_query("Hi",session_id="chat_session")
-            
-        print("[✓] AI Agent initialized successfully")
+
+        # The first query to the model is slow (about 30 s), so send one as a
+        # warm-up, but in the background: the dashboard opens at once, and a
+        # chat question asked meanwhile waits for it (agent_lock).
+        warmup_task = asyncio.create_task(warm_up_agent())
+
+        print("[✓] AI Agent initialized successfully (warming up the model in the background)")
         return True
         
     except Exception as e:
@@ -782,6 +784,22 @@ async def initialize_agent():
         import traceback
         traceback.print_exc()
         return False
+
+warmup_task = None
+
+
+async def warm_up_agent():
+    """Send the agent a first query so the first real question is answered quickly."""
+    start = time.monotonic()
+    try:
+        async with agent_lock:
+            await agent_service.process_query("Hi", session_id="chat_session")
+        print(f"[✓] Model warm-up done in {time.monotonic() - start:.0f}s")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f"[!] Model warm-up failed (the agent still works): {e}")
+
 
 async def broadcast_anomalies():
     """Continuously broadcast anomaly notifications from PCAP monitor to WebSocket clients."""
@@ -873,6 +891,8 @@ async def lifespan(app: FastAPI):
     yield
     
     # Shutdown
+    if warmup_task and not warmup_task.done():
+        warmup_task.cancel()
     if pcap_monitor:
         pcap_monitor.stop()
     
