@@ -6,6 +6,8 @@ Connector and reads the anomalies through an MCP server (port 8081). Based on NX
 dm-agentic-ai-network-management demo, extended by Future Electronics."
 HOMEPAGE = "https://github.com/nxp-appcodehub/dm-agentic-ai-network-management"
 SECTION = "demos"
+# PR is raised by scripts/publish-feed.py when the contents change
+PR = "r1"
 
 LICENSE = "BSD-3-Clause"
 LIC_FILES_CHKSUM = "file://app/LICENSE.txt;md5=04a5ce3ba80247b203d10c1cc15ee4e5"

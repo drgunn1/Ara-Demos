@@ -133,8 +133,10 @@ def bump_pr(bb):
         s = s[:m.start()] + new + s[m.end():]
     else:  # default r0
         new = 'PR = "r1"'
-        s = re.sub(r'^(SECTION\s*=.*\n)', r"\1" + new + "  # raised by scripts/publish-feed.py when the contents change\n",
-                   s, count=1, flags=re.M)
+        # BitBake allows no comment after an assignment, so it goes on the line above
+        s = re.sub(r'^(SECTION\s*=.*\n)',
+                   lambda m: m.group(1) + "# PR is raised by scripts/publish-feed.py when the contents change\n"
+                   + new + "\n", s, count=1, flags=re.M)
         if new not in s:
             s = new + "\n" + s
     open(bb, "w").write(s)
