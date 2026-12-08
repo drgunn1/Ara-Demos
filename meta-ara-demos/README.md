@@ -140,7 +140,9 @@ packages' install scripts would otherwise switch it off). A demo started from a 
 The feed's date isn't checked (demo boards often have the wrong time), but its signature is:
 boards only accept a feed signed with the key in
 `recipes-core/ara-demos-update/files/ara-demos-feed.gpg`. HTTPS to GitHub still needs a roughly
-correct clock.
+correct clock: meta-networking's `ntp.conf` has only the board's own clock, so this layer adds
+`pool.ntp.org` to it (`dynamic-layers/networking-layer/.../ntp_%.bbappend`), and ntpd sets the
+time as soon as the board is online.
 
 **Publishing an update.** Change the demo, then on the build machine:
 
