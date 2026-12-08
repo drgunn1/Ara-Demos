@@ -46,12 +46,26 @@ def camera_source(dev, kind, fmt, w, h, fps, name):
     return f"{CAMERA}{dev}|{kind}|{fmt}|{w}|{h}|{fps}|{name}"
 
 
+def output_size(c):
+    """(W, H) of the frames the app gets from a camera (parse_camera dict). The i.MX95 ISP
+    (NXP neo libcamera handler) only outputs the sensor's own modes (OS08A20: 1920x1080 or
+    3840x2160), so a larger frame is scaled down to the model's width on the G2D, in the same
+    pass that converts it to BGRx: inference pre-processing and the display then work on a
+    1024x576 frame, as with the clips, instead of 2.25x the pixels."""
+    w, h = c["width"], c["height"]
+    if c["kind"] != "libcamera" or "usb" in c["device"] or w <= TARGET_W:
+        return w, h
+    return TARGET_W, round(h * TARGET_W / w / 8) * 8
+
+
 def describe(src):
     """Short human label."""
     if is_camera(src):
         c = parse_camera(src)
         if c["kind"] == "libcamera":  # the ISP sets the rate (libcamera doesn't report it)
-            return f"Camera: {c['name']}  ({c['width']}×{c['height']} {c['format']} via ISP)"
+            ow, oh = output_size(c)
+            scaled = "" if (ow, oh) == (c["width"], c["height"]) else f" -> {ow}×{oh}"
+            return f"Camera: {c['name']}  ({c['width']}×{c['height']} {c['format']} via ISP{scaled})"
         fmt = "MJPEG" if c["kind"] == "jpeg" else c["format"]
         return f"Camera: {c['name']}  ({c['width']}×{c['height']} {fmt} {c['fps']} fps)"
     return os.path.basename(src)
@@ -60,8 +74,7 @@ def describe(src):
 def size_of(src):
     """(W, H) for a camera source; None for files (ask the Discoverer)."""
     if is_camera(src):
-        c = parse_camera(src)
-        return c["width"], c["height"]
+        return output_size(parse_camera(src))
     return None
 
 
@@ -73,8 +86,10 @@ def source_head(src):
             # MIPI (ISI / ISP) frames are contiguous DMA buffers the G2D can blit; a USB camera seen
             # through libcamera hands over ordinary memory ("Can't get physical address"): CPU convert
             conv = "videoconvert" if "usb" in dev else "imxvideoconvert_g2d"
+            ow, oh = output_size(c)
+            size = "" if (ow, oh) == (w, h) else f",width={ow},height={oh}"  # G2D scales (output_size)
             return (f'libcamerasrc camera-name="{dev}" ! video/x-raw,format={c["format"]},width={w},height={h} ! '
-                    f"{conv} ! video/x-raw,format=BGRx ! tee name=t ")
+                    f"{conv} ! video/x-raw,format=BGRx{size} ! tee name=t ")
         # UVC webcams stretch exposure (dropping to ~10 fps) in dim light unless told not to;
         # v4l2src's extra-controls didn't stick on the C270, so set it with v4l2-ctl
         _set_ctrl(dev, "exposure_dynamic_framerate", 0)

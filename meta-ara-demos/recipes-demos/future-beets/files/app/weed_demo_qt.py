@@ -2,7 +2,7 @@
 """Future Beets the weeds: Qt front end for the i.MX95 + Ara240 weed / sugar beet demo.
 
 The GStreamer / Ara240 engine is weed_demo.Demo (VPU decode -> G2D -> int8 -> 2x tensor_filter(ara2)
--> decode on the A55). The video and its detection boxes (gdkpixbufoverlay) are drawn by waylandsink
+-> decode on the A55). The video and its detection boxes (cairooverlay) are drawn by waylandsink
 straight into a native child surface of this Qt window, so no video frame passes through Python
 or Qt (PySide6 holds the GIL while Qt paints, which starved the inference threads when Qt drew the
 frames). Qt draws everything else: title, logo, statistics, buttons and the info page.
@@ -573,7 +573,8 @@ class Window(QWidget):
         with d.lock:
             dets, times = list(d.dets), list(d.inf_times)
         fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 2 and not d.paused else 0.0
-        dfps = d.display_fps() or 0.0  # the display sink's own count of rendered frames
+        pt = d.draw_times
+        dfps = (len(pt) - 1) / (pt[-1] - pt[0]) if len(pt) > 2 and not d.paused else 0.0
         nw = sum(x[5] == 1 for x in dets)
         self.vals["weeds"].setText(str(nw))
         self.vals["beets"].setText(str(len(dets) - nw))
@@ -601,7 +602,9 @@ class Window(QWidget):
             c = sources.parse_camera(src)
             self.vals["type"].setText("Live camera")
             rate = "" if c["kind"] == "libcamera" else f" @ {c['fps']}"  # ISP rate isn't reported
-            self.vals["res"].setText(f"{c['width']}\u00d7{c['height']}{rate}")
+            ow, oh = sources.output_size(c)  # MIPI: 1080p from the ISP, scaled on the G2D
+            frm = "" if (ow, oh) == (c["width"], c["height"]) else f" (from {c['width']}\u00d7{c['height']})"
+            self.vals["res"].setText(f"{ow}\u00d7{oh}{rate}{frm}")
         else:
             self.vals["type"].setText("Video file" if src else "--")
             self.vals["res"].setText(f"{d.frame_wh[0]}\u00d7{d.frame_wh[1]}" if d.frame_wh else "--")
