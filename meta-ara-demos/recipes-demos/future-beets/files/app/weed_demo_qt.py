@@ -10,14 +10,20 @@ frames). Qt draws everything else: title, logo, statistics, buttons and the info
 Source: the drop-down picks all clips, one clip, a live camera (V4L2: USB UVC or MIPI; best mode
 near 1024x576 at >= 25 fps, found automatically and on hot-plug) or "Browse..." for any video file.
 Controls: buttons, or keys Space/P (play/pause), W (boxes), H (headless), I (info), Esc/Q (close).
+Updates: with the ara-demos-update package, the app checks the demos' package feed (30 s after start,
+then every 6 hours; ARA_DEMOS_UPDATE_CHECK=0 turns that off), shows "Update available" in the header
+and asks before installing. Info > Check for updates checks at once.
 Remote:  pkill -USR1 -f "python3 [w]eed_demo_qt"  (pause)    pkill -USR2 -f "python3 [w]eed_demo_qt"  (boxes)
 
   python3 weed_demo_qt.py --model ara576hwc/model/model.dvm --ioparams ara576hwc/ioparams.json --loop videos576/*.mp4
 """
 import argparse
+import html
 import os
 import signal
+import subprocess
 import sys
+import threading
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "wayland")
@@ -39,6 +45,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sources  # noqa: E402
 import weed_demo  # noqa: E402
 from weed_demo import GLib, Gst  # noqa: E402
+
+try:  # the ara-demos-update package (apt feed + this module); without it there are no update checks
+    import ara_demos_update as updater  # noqa: E402
+except ImportError:
+    updater = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGO = os.path.join(HERE, "assets", "future_electronics_logo.svg")
@@ -126,6 +137,9 @@ QPushButton:checked {{ background: {DARK_GREEN}; border-color: {GREEN}; }}
 QPushButton:disabled {{ background: #22282b; color: #5f696e; border-color: #2f363a; }}
 QPushButton#close {{ background: #5a1f1c; border-color: #7a2a25; }}
 QPushButton#close:hover {{ border-color: #ff4d42; }}
+QPushButton#update {{ background: {GREEN}; border-color: {DARK_GREEN}; font-size: 17px; padding: 8px 10px;
+                      min-width: 0px; }}
+QPushButton#update:hover {{ border-color: #15181a; }}
 """
 
 
@@ -293,6 +307,24 @@ class QtDemo(weed_demo.Demo):
         print(f"total inferences: {self.total_inf}", flush=True)
 
 
+def installed_version(pkg="future-beets"):
+    r = subprocess.run(["dpkg-query", "-W", "-f", "${Version}", pkg], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def size_text(n):
+    return f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{max(1, round(n / 1e3))} kB"
+
+
+def under_service():
+    """True when started by future-beets.service (an update restarts the service itself)."""
+    try:
+        with open("/proc/self/cgroup") as f:
+            return "future-beets.service" in f.read()
+    except OSError:
+        return False
+
+
 def _signal_add(prio, sig, fn):  # GLib.unix_signal_add is deprecated in newer PyGObject
     try:
         from gi.repository import GLibUnix
@@ -324,7 +356,16 @@ class Window(QWidget):
         tb.addWidget(title)
         tb.addWidget(sub)
         hl.addLayout(tb, 1)
-        hl.addSpacing(logo.width())  # keeps the title centred on the screen
+        # same width as the logo, so the title stays centred on the screen; holds "Update available"
+        right = QWidget()
+        right.setFixedWidth(logo.width())
+        rl = QHBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.upd_btn = QPushButton("⬆  Update available", objectName="update")
+        self.upd_btn.clicked.connect(lambda: self.show_update())
+        self.upd_btn.hide()
+        rl.addWidget(self.upd_btn)
+        hl.addWidget(right)
 
         # stats panel
         panel = QFrame(objectName="panel")
@@ -450,6 +491,14 @@ class Window(QWidget):
         self.timer = QTimer(self, interval=250, timeout=self.update_stats)
         self.timer.start()
 
+        self.upd = None  # result of the last update check (see check_updates)
+        self.upd_announced = None  # versions already offered in a pop-up
+        self.upd_manual = self.upd_checking = False
+        if updater is not None and os.environ.get("ARA_DEMOS_UPDATE_CHECK", "1") != "0":
+            QTimer.singleShot(30_000, self.check_updates)
+            self.upd_timer = QTimer(self, interval=6 * 3600_000, timeout=self.check_updates)
+            self.upd_timer.start()
+
         self.files = sorted(demo.files)
         self.extra_files = []
         self.cameras = []
@@ -560,13 +609,163 @@ class Window(QWidget):
         tb = QTextBrowser()
         tb.setHtml(INFO_HTML)
         v.addWidget(tb)
+        ver = installed_version()
+        foot = QHBoxLayout()
+        foot.addWidget(QLabel(f"Version {ver}" if ver else "Version: not installed as a package",
+                              styleSheet="color:#555; font-size:16px;"))
+        foot.addStretch(1)
+        if updater is not None:
+            chk = QPushButton("Check for updates")
+            chk.clicked.connect(lambda: (dlg.accept(), self.check_updates(manual=True)))
+            foot.addWidget(chk)
         bb = QDialogButtonBox(QDialogButtonBox.Close, rejected=dlg.reject)
         bb.button(QDialogButtonBox.Close).clicked.connect(dlg.reject)
-        v.addWidget(bb)
+        foot.addWidget(bb)
+        v.addLayout(foot)
         dlg.resize(int(self.width() * 0.6), int(self.height() * 0.8))
         dlg.exec()
         if was_playing and d.paused:
             d.toggle_pause()
+
+    # ---------------- updates (ara_demos_update) ----------------
+    def check_updates(self, manual=False):
+        """Ask the package feed for newer demo packages, on a thread (apt-get update can take a
+        while); poll_updates picks up the answer."""
+        if updater is None or self.upd_checking:
+            return
+        if updater.running():  # an install is under way (e.g. started from a shell)
+            return
+        self.upd_checking, self.upd_manual = True, self.upd_manual or manual
+        self.upd_result = None
+
+        def work():
+            try:
+                res = updater.check()
+                if res["updates"]:
+                    res["notes"] = updater.notes()
+            except Exception as e:  # noqa: BLE001
+                res = {"updates": [], "error": str(e)}
+            self.upd_result = res
+
+        threading.Thread(target=work, daemon=True).start()
+        QTimer.singleShot(500, self.poll_updates)
+
+    def poll_updates(self):
+        res = self.upd_result
+        if res is None:
+            QTimer.singleShot(500, self.poll_updates)
+            return
+        self.upd_checking = False
+        manual, self.upd_manual = self.upd_manual, False
+        if res["error"]:
+            print(f"update check: {res['error']}", flush=True)
+            if manual:
+                self.message("Check for updates", "Couldn't check for updates:<br><br>" + html.escape(res["error"]))
+            return
+        self.upd = res if res["updates"] else None
+        self.upd_btn.setVisible(self.upd is not None)
+        if self.upd is None:
+            if manual:
+                self.message("Check for updates", "The demo is up to date.")
+            return
+        key = tuple((u["package"], u["candidate"]) for u in res["updates"])
+        print("update available: " + ", ".join(f"{p} {v}" for p, v in key), flush=True)
+        if manual or key != self.upd_announced:  # pop up once per new version; the button stays
+            self.upd_announced = key
+            self.show_update()
+
+    def message(self, title, text):
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.setStyleSheet("QDialog{background:white;} QLabel{font-size:19px; color:#222;}"
+                          "QPushButton{font-size:20px; padding:10px 30px;}")
+        v = QVBoxLayout(dlg)
+        v.addWidget(QLabel(text, wordWrap=True))
+        v.addWidget(QDialogButtonBox(QDialogButtonBox.Ok, accepted=dlg.accept))
+        dlg.resize(560, 220)
+        dlg.exec()
+
+    def show_update(self):
+        """What's new and Install now / Later; then the install's progress and a restart."""
+        if self.upd is None:
+            return
+        ups = self.upd["updates"]
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Update available")
+        dlg.setStyleSheet("QDialog{background:white;} QTextBrowser{border:none; font-size:17px; color:#222;}"
+                          "QPushButton{font-size:20px; padding:10px 30px;}")
+        v = QVBoxLayout(dlg)
+        tb = QTextBrowser()
+        rows = "".join(
+            f"<tr><td>{html.escape(u['package'])}&nbsp;&nbsp;</td><td>{html.escape(u['installed'])} &rarr; "
+            f"<b>{html.escape(u['candidate'])}</b>&nbsp;&nbsp;</td><td>{size_text(u['size'])}</td></tr>" for u in ups)
+        notes = self.upd.get("notes")
+        tb.setHtml(f"<h2 style='color:{DARK_GREEN}'>An update is available</h2><table>{rows}</table>"
+                   f"<p>Download: {size_text(sum(u['size'] for u in ups))}. "
+                   "The demo restarts once the update is installed.</p>"
+                   + (f"<h3>What's new</h3><pre style='white-space:pre-wrap'>{html.escape(notes[:6000])}</pre>"
+                      if notes else ""))
+        v.addWidget(tb)
+        bb = QDialogButtonBox()
+        install = bb.addButton("Install now", QDialogButtonBox.AcceptRole)
+        later = bb.addButton("Later", QDialogButtonBox.RejectRole)
+        later.clicked.connect(dlg.reject)
+        v.addWidget(bb)
+
+        def finish(text, restart):
+            tb.append("\n" + text)
+            later.setText("Later" if restart else "Close")
+            later.setEnabled(True)
+            if restart:
+                install.setText("Restart demo")
+                install.setEnabled(True)
+                install.clicked.disconnect()
+                install.clicked.connect(self.restart)
+
+        def follow():
+            st = updater.status() or {}
+            tb.setPlainText("\n".join(st.get("lines", [])[-40:]))
+            tb.verticalScrollBar().setValue(tb.verticalScrollBar().maximum())
+            state = st.get("state")
+            if state == "running":
+                QTimer.singleShot(500, follow)
+            elif state == "done":
+                self.upd = None
+                self.upd_btn.hide()
+                if under_service():  # the update unit restarts the service, and this process with it
+                    tb.append("\nUpdate installed. The demo is restarting...")
+                else:
+                    finish("Update installed.", True)
+            else:
+                finish(st.get("message") or "The update failed.", False)
+
+        def go():
+            install.setEnabled(False)
+            later.setEnabled(False)
+            tb.setPlainText("Starting the update...")
+            try:
+                updater.start_install([u["package"] for u in ups])
+            except Exception as e:  # noqa: BLE001
+                tb.setPlainText(f"Couldn't start the update: {e}")
+                later.setText("Close")
+                later.setEnabled(True)
+                return
+            QTimer.singleShot(500, follow)
+
+        install.clicked.connect(go)
+        dlg.resize(int(self.width() * 0.5), int(self.height() * 0.6))
+        dlg.exec()
+
+    def restart(self):
+        """Start the demo again in this process with the same arguments (new code, model, videos)."""
+        print("restarting after update", flush=True)
+        d = self.demo
+        if getattr(d, "pipe", None) is not None:
+            d.pipe.set_state(Gst.State.NULL)
+            d.pipe = None
+        d.stop_metrics()
+        sys.stdout.flush()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
 
     def update_stats(self):
         d = self.demo

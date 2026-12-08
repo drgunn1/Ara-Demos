@@ -7,8 +7,13 @@ BSP imx-yocto-bsp 6.18.37-2.1.0, Yocto "wrynose", DISTRO fsl-imx-xwayland).
 
 | Recipe | Packages | What it installs |
 |---|---|---|
-| `future-beets` | `future-beets`, `future-beets-model`, `future-beets-videos` | "Future Beets the Weeds": Qt demo that finds sugar beets and weeds and aims a laser at each weed |
+| `future-beets` | `future-beets` | "Future Beets the Weeds": Qt demo that finds sugar beets and weeds and aims a laser at each weed |
+| `future-beets-model` | `future-beets-model` | its Ara240 model (17.6 MB) |
+| `future-beets-videos` | `future-beets-videos` | its video clips (58 MB) |
 | `future-agentic-nms` | `future-agentic-nms`, `future-agentic-nms-capture` | "Future/NXP Agentic AI Network Monitoring System": BACnet anomaly detection with a web dashboard and an AI agent (Qwen2.5-7B on the Ara240) |
+| `ara-demos-update` | `ara-demos-update` | the boards' update feed (apt source + signing key) and the `ara-demos-update` command; see [Updates](#updates) |
+
+The model and the clips are their own recipes so that an update of the app downloads only the app.
 
 `future-beets` installs to `/opt/ara-demos/future-beets/`, plus `/usr/bin/future-beets` and a
 systemd unit `future-beets.service` (installed, not enabled).
@@ -108,6 +113,53 @@ to `conf/local.conf` (the setup above is still needed once).
 The application files in `recipes-demos/future-agentic-nms/files/app` are commit `41b76e1` of
 github.com/drgunn1/dm-agentic-ai-network-management (branch `bacnet-demo-improvements`). To update
 them, replace that folder with `git archive` of a newer commit (without `tests/`).
+
+## Updates
+
+Boards update their demo packages over the internet from a signed apt feed: the assets of the
+GitHub release `apt-feed` of github.com/drgunn1/ara-demos. Only packages from this layer come
+from it; the rest of the image stays as flashed.
+
+**On the board.** Future Beets checks the feed 30 s after it starts and then every 6 hours
+(`ARA_DEMOS_UPDATE_CHECK=0` turns that off). When something newer is there, it shows what's new
+with **Install now** / **Later**, and an **Update available** button stays in the header.
+**Info > Check for updates** checks at once. From a shell:
+
+```sh
+ara-demos-update check        # what's newer in the feed
+ara-demos-update install      # install it (asks first; -y doesn't)
+ara-demos-update status       # progress of the last install; full log in /var/log/ara-demos-update.log
+```
+
+An install runs in its own systemd unit (`ara-demos-update-*`), because upgrading a demo package
+stops that demo's service and would otherwise kill the install. Afterwards it puts each demo
+service back as it was: running services are restarted, and "start at boot" is kept (the
+packages' install scripts would otherwise switch it off). A demo started from a shell offers
+**Restart demo** instead.
+
+The feed's date isn't checked (demo boards often have the wrong time), but its signature is:
+boards only accept a feed signed with the key in
+`recipes-core/ara-demos-update/files/ara-demos-feed.gpg`. HTTPS to GitHub still needs a roughly
+correct clock.
+
+**Publishing an update.** Change the demo, then on the build machine:
+
+```sh
+cd ~/imx-yocto-bsp-6.18.37_2.1.0/sources/meta-ara-demos
+scripts/publish-feed.py -m "What changed, in a sentence or two"
+```
+
+It builds the layer's recipes, finds the packages whose contents changed, raises those recipes'
+`PR` (r0 -> r1 ...) so boards see a newer version, writes and signs the feed, shows what it will
+upload and uploads it after you confirm. Commit the `PR` changes with your other changes. The
+message goes into the feed's `NEWS`, which boards show as "What's new".
+
+* `--local DIR --serve 8765`: write the feed to a folder and serve it on the LAN instead (for
+  testing: point a board's `/etc/apt/sources.list.d/ara-demos.sources` at
+  `http://<build machine>:8765/`).
+* The signing key is in `~/.ara-demos-feed-gnupg` on the build machine (made on first use, no
+  passphrase). Keep a backup: boards trust only this key, and a new key needs a new image (or
+  `ara-demos-update` installed by hand) on every board.
 
 ## Cameras
 

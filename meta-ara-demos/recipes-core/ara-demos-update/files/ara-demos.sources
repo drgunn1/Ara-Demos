@@ -1,0 +1,6 @@
+# Package feed for the Ara240 demos (meta-ara-demos), published with scripts/publish-feed.py.
+# The demo apps check it for updates; from a shell: ara-demos-update check / install
+Types: deb
+URIs: https://github.com/drgunn1/ara-demos/releases/download/apt-feed/
+Suites: ./
+Signed-By: /usr/share/keyrings/ara-demos-feed.gpg
