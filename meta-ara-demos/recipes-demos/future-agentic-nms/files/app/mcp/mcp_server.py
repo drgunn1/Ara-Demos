@@ -5,6 +5,8 @@ SPDX-License-Identifier: BSD-3-Clause
 
 import asyncio
 import inspect
+import json
+import re
 import sys
 from fastmcp import FastMCP
 from fastmcp.dependencies import Progress
@@ -187,7 +189,11 @@ def get_device_details(instance_number: int) -> DeviceDetailResponse:
 # capture file into pcap_files, where the PCAP monitor analyzes it.
 CAPTURE_SERVICE = "bacnet-capture.service"
 CAPTURE_DEFAULTS = Path("/etc/default/bacnet-capture")
+# The interface asked for through this tool; bacnet-capture.sh reads it at start and
+# it overrides CAPTURE_INTERFACE until the next reboot
+CAPTURE_INTERFACE_FILE = Path("/run/bacnet-capture/interface")
 PCAP_DIR = Path(__file__).parent.parent / "pcap_files"
+_IFACE_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,14}$')
 
 
 async def _systemctl(*args: str, timeout: float = 45) -> tuple[int, str]:
@@ -205,7 +211,7 @@ async def _systemctl(*args: str, timeout: float = 45) -> tuple[int, str]:
         return 124, f"systemctl {' '.join(args)} timed out"
 
 
-def _capture_interface() -> str:
+def _default_interface() -> str:
     """CAPTURE_INTERFACE from /etc/default/bacnet-capture (default eth0)."""
     try:
         for line in CAPTURE_DEFAULTS.read_text().splitlines():
@@ -217,9 +223,39 @@ def _capture_interface() -> str:
     return "eth0"
 
 
+def _capture_interface() -> str:
+    """The interface capture uses: the one asked for here, else the configured one."""
+    try:
+        name = CAPTURE_INTERFACE_FILE.read_text().strip()
+        if _IFACE_NAME_RE.match(name):
+            return name
+    except OSError:
+        pass
+    return _default_interface()
+
+
+def _interfaces() -> list[str]:
+    """Network interfaces of this gateway (as dumpcap can open them)."""
+    try:
+        return sorted(p.name for p in Path("/sys/class/net").iterdir() if p.name != "lo")
+    except OSError:
+        return []
+
+
+def _link_note(name: str) -> str:
+    """A warning when the interface has no link, so nothing would be captured."""
+    if name == "any":
+        return ""
+    try:
+        carrier = (Path("/sys/class/net") / name / "carrier").read_text().strip()
+    except OSError:
+        carrier = "0"     # interface down: carrier cannot be read
+    return "" if carrier == "1" else f" Note: {name} has no link (cable unplugged or interface down), so no packets will be captured until it comes up."
+
+
 async def _capture_state(message: str, status: str = "success") -> CaptureResponse:
     _, state = await _systemctl("is-active", CAPTURE_SERVICE)
-    files = sorted(PCAP_DIR.glob("capture_*.pcapng"))
+    files = sorted(PCAP_DIR.glob("capture_*.pcapng"), key=lambda p: p.stat().st_mtime)
     return CaptureResponse(
         status=status,
         capturing=state in ("active", "activating", "reloading"),
@@ -230,19 +266,38 @@ async def _capture_state(message: str, status: str = "success") -> CaptureRespon
     )
 
 
+async def _start_capture(note: str = "") -> CaptureResponse:
+    await _systemctl("reset-failed", CAPTURE_SERVICE)
+    code, out = await _systemctl("start", CAPTURE_SERVICE)
+    if code == 0:
+        await asyncio.sleep(2)   # dumpcap exits at once on a bad interface or filter
+        _, state = await _systemctl("is-active", CAPTURE_SERVICE)
+    if code != 0 or state not in ("active", "activating"):
+        _, log = await _systemctl("status", "--no-pager", "-n", "3", CAPTURE_SERVICE)
+        last = log.splitlines()[-1] if log else out
+        return await _capture_state(f"Capture failed to start: {_clip(last, 160)}", "error")
+    iface = _capture_interface()
+    return await _capture_state(
+        f"Capture turned on for {iface}. Each minute's traffic is saved to pcap_files and "
+        f"analyzed.{note}{_link_note(iface)}")
+
+
 @mcp.tool()
-async def control_capture(action: str = "status") -> CaptureResponse:
+async def control_capture(action: str = "status", interface: Optional[str] = None) -> CaptureResponse:
     """Turns live network capture to capture files on or off, or reports its state.
 
     Args:
         action: "start" (turn capture on), "stop" (turn it off) or "status".
+        interface: Network interface to capture on, e.g. "eth1" (only for "start";
+            default: the one used last).
 
     Returns:
         CaptureResponse: Whether capture is on, the interface and the capture files.
     """
     action = (action or "status").strip().lower()
     action = {"on": "start", "enable": "start", "off": "stop", "disable": "stop"}.get(action, action)
-    logger.info(f"Tool: control_capture called with action={action}")
+    interface = (interface or "").strip() or None
+    logger.info(f"Tool: control_capture called with action={action}, interface={interface}")
     if action not in ("start", "stop", "status"):
         return await _capture_state(f'Unknown action "{action}"; use start, stop or status.', "error")
 
@@ -254,29 +309,113 @@ async def control_capture(action: str = "status") -> CaptureResponse:
     _, state = await _systemctl("is-active", CAPTURE_SERVICE)
     running = state in ("active", "activating", "reloading")
     if action == "status":
-        return await _capture_state("Capture is on." if running else "Capture is off.")
+        return await _capture_state(
+            f"Capture is on ({_capture_interface()})." if running else "Capture is off.")
 
-    if action == "start":
+    if action == "stop":
+        if not running:
+            return await _capture_state("Capture was already off.")
+        # Stopping moves the file in progress into pcap_files, where it is analyzed
+        code, out = await _systemctl("stop", CAPTURE_SERVICE)
+        if code != 0:
+            return await _capture_state(f"Capture failed to stop: {_clip(out, 160)}", "error")
+        return await _capture_state("Capture turned off. The last capture file will be analyzed.")
+
+    # start, on the interface asked for (or the current one)
+    note = ""
+    if interface:
+        available = _interfaces()
+        if interface != "any" and (not _IFACE_NAME_RE.match(interface) or interface not in available):
+            return await _capture_state(
+                f'There is no network interface "{_clip(interface, 20)}" on this gateway. '
+                f"Available: {', '.join(available + ['any'])}.", "error")
+        previous = _capture_interface()
+        if running and interface == previous:
+            return await _capture_state(f"Capture was already on for {interface}.")
+        try:
+            CAPTURE_INTERFACE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            CAPTURE_INTERFACE_FILE.write_text(interface + "\n")
+        except OSError as e:
+            return await _capture_state(f"Could not select {interface}: {e}", "error")
         if running:
-            return await _capture_state("Capture was already on.")
-        await _systemctl("reset-failed", CAPTURE_SERVICE)
-        code, out = await _systemctl("start", CAPTURE_SERVICE)
-        if code == 0:
-            await asyncio.sleep(2)   # dumpcap exits at once on a bad interface or filter
-            _, state = await _systemctl("is-active", CAPTURE_SERVICE)
-        if code != 0 or state not in ("active", "activating"):
-            _, log = await _systemctl("status", "--no-pager", "-n", "3", CAPTURE_SERVICE)
-            last = log.splitlines()[-1] if log else out
-            return await _capture_state(f"Capture failed to start: {_clip(last, 160)}", "error")
-        return await _capture_state("Capture turned on. A new capture file is analyzed every few minutes.")
+            # Switch: stopping saves the file in progress; then capture on the new interface
+            await _systemctl("stop", CAPTURE_SERVICE)
+            note = f" Switched from {previous}; what it captured so far was saved."
+    elif running:
+        return await _capture_state(f"Capture was already on for {_capture_interface()}.")
+    return await _start_capture(note)
 
-    if not running:
-        return await _capture_state("Capture was already off.")
-    # Stopping moves the file in progress into pcap_files, where it is analyzed
-    code, out = await _systemctl("stop", CAPTURE_SERVICE)
-    if code != 0:
-        return await _capture_state(f"Capture failed to stop: {_clip(out, 160)}", "error")
-    return await _capture_state("Capture turned off. The last capture file will be analyzed.")
+
+class InterfaceInfo(BaseModel):
+    name: str
+    kind: str                      # ethernet, wireless, can, other
+    up: bool = False               # administratively up
+    link: bool = False             # cable/carrier present
+    active: bool = False           # up with a link: traffic can be captured
+    ipv4: list[str] = Field(default_factory=list)
+    mac: Optional[str] = None
+    speed_mbps: Optional[int] = None
+    capturing: bool = False        # live capture is running on it
+
+class InterfacesResponse(BaseModel):
+    status: str
+    count: int
+    active: int
+    interfaces: list[InterfaceInfo]
+
+
+def _sys_net(name: str, item: str) -> Optional[str]:
+    try:
+        return (Path("/sys/class/net") / name / item).read_text().strip()
+    except OSError:
+        return None
+
+
+async def _ipv4_addresses() -> dict[str, list[str]]:
+    """IPv4 addresses per interface, from `ip -j -4 addr`."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ip", "-j", "-4", "addr", "show",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), 10)
+        return {i["ifname"]: [f'{a["local"]}/{a["prefixlen"]}' for a in i.get("addr_info", [])
+                              if a.get("family") == "inet"]
+                for i in json.loads(out or b"[]")}
+    except Exception:
+        return {}
+
+
+@mcp.tool()
+async def get_network_interfaces() -> InterfacesResponse:
+    """Lists the gateway's network interfaces: whether each is active (up with a link),
+    its IPv4 addresses, and which one live capture is using.
+
+    Returns:
+        InterfacesResponse: The interfaces, active ones first.
+    """
+    logger.info("Tool: get_network_interfaces called")
+    addresses = await _ipv4_addresses()
+    _, state = await _systemctl("is-active", CAPTURE_SERVICE)
+    capture_on = _capture_interface() if state in ("active", "activating") else None
+    result = []
+    for name in _interfaces():
+        wireless = (Path("/sys/class/net") / name / "wireless").is_dir()
+        kind = {"1": "wireless" if wireless else "ethernet", "280": "can"}.get(
+            _sys_net(name, "type") or "", "other")
+        up = _sys_net(name, "operstate") in ("up", "unknown") or \
+            bool(int(_sys_net(name, "flags") or "0", 16) & 0x1)
+        link = _sys_net(name, "carrier") == "1"
+        speed = _sys_net(name, "speed") if link else None
+        result.append(InterfaceInfo(
+            name=name, kind=kind, up=up, link=link, active=up and link,
+            ipv4=addresses.get(name, []),
+            mac=_sys_net(name, "address") if kind != "can" else None,
+            speed_mbps=int(speed) if speed and speed.lstrip("-").isdigit() and int(speed) > 0 else None,
+            capturing=capture_on in (name, "any"),
+        ))
+    result.sort(key=lambda i: (not i.active, i.name))
+    return InterfacesResponse(status="success", count=len(result),
+                              active=sum(i.active for i in result), interfaces=result)
 
 
 # Run the server

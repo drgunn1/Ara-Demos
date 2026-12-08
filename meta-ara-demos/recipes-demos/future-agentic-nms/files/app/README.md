@@ -241,11 +241,12 @@ uv run web/backend.py
 #### Live capture (optional)
 
 `bacnet-capture.sh` captures live traffic with Wireshark's `dumpcap` and feeds it to the
-demo. It writes to a staging folder (`/var/lib/bacnet-capture`), starts a new file every
-5 minutes, and moves each finished file into `pcap_files` as
-`capture_<date>_<time>.pcapng`, where the demo analyzes it once. Intervals with no
-packets are dropped, and only the newest 24 `capture_*` files are kept (other files in
-`pcap_files` are never touched).
+demo. dumpcap writes into `pcap_files/.live`, starts a new file every minute, and each
+finished file is moved up into `pcap_files` as `capture_<date>_<time>.pcapng`, where the
+demo analyzes it once (the demo only reads files directly in `pcap_files`, so the file
+still being written is never analyzed half-written). Intervals with no packets are dropped
+and logged ("No packets on eth0 ..."), and only the newest 60 `capture_*` files are kept
+(other files in `pcap_files` are never touched).
 
 Install it as a service; it is not enabled, so it only runs when started:
 ```bash
@@ -259,9 +260,17 @@ On stop, the file in progress is moved into `pcap_files` too. To capture at ever
 `systemctl enable bacnet-capture`.
 
 The AI agent can turn capture on and off too, through the MCP tool `control_capture`
-(action `start`, `stop` or `status`), which starts and stops this service: ask it, for
-example, "Start the packet capture", "Is capture running?" or "Stop capturing". The MCP
+(action `start`, `stop` or `status`, and optionally an `interface`), which starts and stops
+this service: ask it, for example, "Start capturing data on eth1", "Is capture running?" or
+"Stop capturing". An interface named this way is written to `/run/bacnet-capture/interface`
+and used instead of `CAPTURE_INTERFACE` until the next reboot; asking for another interface
+while capture runs switches to it. The agent warns when the interface has no link. The MCP
 server must run as root for this (as `bacnet-mcp.service` does).
+
+To pick an interface, ask the agent "What network interfaces are available?" or "Which
+network interfaces are active?" (MCP tool `get_network_interfaces`): it lists each interface
+with its type, whether it is active (up, with a link), its IPv4 addresses and the one being
+captured.
 
 Settings live in `/etc/default/bacnet-capture` (restart the service after changing them):
 
@@ -269,8 +278,8 @@ Settings live in `/etc/default/bacnet-capture` (restart the service after changi
 |---|---|---|
 | `CAPTURE_INTERFACE` | `eth0` | Interface to capture on (`dumpcap -D` lists them) |
 | `CAPTURE_FILTER` | all UDP, ARP and BACnet/Ethernet | Capture filter; UDP on any port catches BACnet/IP on non-standard ports |
-| `ROTATE_SECONDS` | `300` | Seconds per capture file |
-| `KEEP_FILES` | `24` | Capture files kept in `pcap_files` |
+| `ROTATE_SECONDS` | `60` | Seconds per capture file |
+| `KEEP_FILES` | `60` | Capture files kept in `pcap_files` |
 
 ### 3.5 Access the Web Dashboard
 

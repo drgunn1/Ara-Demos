@@ -4,33 +4,51 @@
 #
 # Capture network traffic with Wireshark's dumpcap and feed it to the demo.
 #
-# dumpcap writes into a staging folder and starts a new file every
-# ROTATE_SECONDS. Each finished file is moved into pcap_files as
+# dumpcap writes into pcap_files/.live and starts a new file every
+# ROTATE_SECONDS. Each finished file is moved up into pcap_files as
 # capture_<YYYYmmdd_HHMMSS>.pcapng, where the PCAP monitor parses it once.
-# The file still being written never appears in pcap_files, so it is not
-# parsed half-written. Only the newest KEEP_FILES capture_* files are kept;
+# The monitor only reads files directly in pcap_files, so the file still
+# being written is not parsed half-written. Intervals with no packets are
+# dropped (and logged). Only the newest KEEP_FILES capture_* files are kept;
 # other files in pcap_files are never touched.
 #
 # Settings (environment, or /etc/default/bacnet-capture for the service):
-#   CAPTURE_INTERFACE  interface to capture on           (default eth0)
+#   CAPTURE_INTERFACE  interface to capture on           (default eth0; the AI agent
+#                      can choose another, see CAPTURE_INTERFACE_FILE)
 #   CAPTURE_FILTER     capture filter (BPF)              (default: all UDP, ARP and
 #                      BACnet/Ethernet frames; UDP covers BACnet/IP on any port)
-#   ROTATE_SECONDS     seconds per capture file          (default 300)
-#   KEEP_FILES         capture files kept in pcap_files  (default 24)
+#   ROTATE_SECONDS     seconds per capture file          (default 60)
+#   KEEP_FILES         capture files kept in pcap_files  (default 60)
 #   PCAP_DIR           where finished files go           (default <project>/pcap_files)
-#   STAGING_DIR        where dumpcap writes              (default /var/lib/bacnet-capture)
+#   STAGING_DIR        where dumpcap writes              (default $PCAP_DIR/.live)
+#   CAPTURE_INTERFACE_FILE  interface chosen through the agent; overrides
+#                      CAPTURE_INTERFACE until reboot    (default /run/bacnet-capture/interface)
 
 set -u
 PROJECT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 CAPTURE_INTERFACE=${CAPTURE_INTERFACE:-eth0}
+CAPTURE_INTERFACE_FILE=${CAPTURE_INTERFACE_FILE:-/run/bacnet-capture/interface}
 CAPTURE_FILTER=${CAPTURE_FILTER:-udp or arp or (ether[12:2] <= 1500 and ether[14] == 0x82)}
-ROTATE_SECONDS=${ROTATE_SECONDS:-300}
-KEEP_FILES=${KEEP_FILES:-24}
+ROTATE_SECONDS=${ROTATE_SECONDS:-60}
+KEEP_FILES=${KEEP_FILES:-60}
 PCAP_DIR=${PCAP_DIR:-$PROJECT_DIR/pcap_files}
-STAGING_DIR=${STAGING_DIR:-/var/lib/bacnet-capture}
+STAGING_DIR=${STAGING_DIR:-$PCAP_DIR/.live}
+OLD_STAGING_DIR=/var/lib/bacnet-capture     # used by earlier versions
+
+if [ -r "$CAPTURE_INTERFACE_FILE" ]; then
+    chosen=$(head -n 1 "$CAPTURE_INTERFACE_FILE" | tr -cd 'A-Za-z0-9_.:@-')
+    [ -n "$chosen" ] && CAPTURE_INTERFACE=$chosen
+fi
 
 mkdir -p "$PCAP_DIR" "$STAGING_DIR" || exit 1
+
+# Finish files an earlier version left in its staging folder
+if [ "$STAGING_DIR" != "$OLD_STAGING_DIR" ]; then
+    for f in "$OLD_STAGING_DIR"/live_*.pcapng; do
+        [ -f "$f" ] && mv "$f" "$STAGING_DIR/"
+    done
+fi
 
 # Move finished staging files into PCAP_DIR. With "all", the newest file is
 # moved too (used after dumpcap has exited); otherwise it is still being written.
@@ -44,6 +62,7 @@ publish() {
         packets=$(capinfos -Mc "$f" 2>/dev/null | awk '/Number of packets/ {print $NF}')
         if [ "${packets:-0}" = 0 ]; then
             rm -f "$f"          # nothing captured in this interval
+            echo "[*] No packets on $CAPTURE_INTERFACE in the interval from $stamp (nothing saved)"
             continue
         fi
         mv "$f" "$PCAP_DIR/capture_$stamp.pcapng" &&

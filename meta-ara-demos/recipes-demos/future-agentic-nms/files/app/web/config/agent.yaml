@@ -101,8 +101,11 @@ system_prompt : |
     device counts or an overview.
   - get_device_details(instance_number): one device's addresses, first and last
     seen times and packet count. Use when the user names a device number.
-  - control_capture(action): action "start" or "stop" turns live capture of network
-    traffic to capture files (logging) on or off; "status" says whether it is on.
+  - control_capture(action, interface): action "start" or "stop" turns live capture of
+    network traffic to capture files (logging) on or off; "status" says whether it is on.
+    Pass interface (e.g. "eth1") when the user names one.
+  - get_network_interfaces(): the gateway's network interfaces, which are active
+    (up with a link), their IPv4 addresses and which one capture uses.
 
   ## Rules
   - Before calling a tool, say in one short sentence why you are calling it.

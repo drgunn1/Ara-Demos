@@ -9,7 +9,7 @@
 #CAPTURE_FILTER="udp portrange 47808-47823 or arp"
 
 # Seconds per capture file; each finished file is analyzed by the demo once
-#ROTATE_SECONDS=300
+#ROTATE_SECONDS=60
 
 # Number of capture_*.pcapng files kept in pcap_files (oldest are deleted)
-#KEEP_FILES=24
+#KEEP_FILES=60

@@ -105,12 +105,14 @@ Services (all installed, none enabled):
 * `bacnet-mcp`: MCP server for the agent (port 8081).
 * `bacnet-backend`: dashboard and agent (port 8080).
 * `bacnet-capture` (package `future-agentic-nms-capture`): live capture into `pcap_files/` with
-  Wireshark's dumpcap, a new file every 5 minutes. Settings are in `/etc/default/bacnet-capture`.
+  Wireshark's dumpcap, a new file every minute. Settings are in `/etc/default/bacnet-capture`.
+  The AI agent can start and stop it, on any interface ("Start capturing data on eth1"),
+  and list the interfaces ("Which network interfaces are active?").
 
 To have the image start the demo at boot, add `SYSTEMD_AUTO_ENABLE:future-agentic-nms = "enable"`
 to `conf/local.conf` (the setup above is still needed once).
 
-The application files in `recipes-demos/future-agentic-nms/files/app` are commit `41b76e1` of
+The application files in `recipes-demos/future-agentic-nms/files/app` are commit `4041350` of
 github.com/drgunn1/dm-agentic-ai-network-management (branch `bacnet-demo-improvements`). To update
 them, replace that folder with `git archive` of a newer commit (without `tests/`).
 
