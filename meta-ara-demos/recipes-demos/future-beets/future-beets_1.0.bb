@@ -1,4 +1,4 @@
-SUMMARY = "Future Beets the weeds: sugar beet / weed laser-aiming demo on i.MX95 + Kinara Ara240"
+SUMMARY = "Future Beets the Weeds: sugar beet / weed laser-aiming demo on i.MX95 + Kinara Ara240"
 DESCRIPTION = "Qt (PySide6) demo: YOLO11s-pose (1024x576 int8, interleaved-RGB input, compiled with the Ara SDK r3.0) finds \
 sugar beets and weeds and gives a laser aim point on each weed. Video comes from files or live \
 cameras (USB UVC via V4L2, MIPI such as the OS08A20 via libcamera + the i.MX95 ISP); decode on the \
@@ -15,7 +15,7 @@ LICENSE:${PN} = "Proprietary"
 LICENSE:${PN}-model = "AGPL-3.0-only & CC-BY-SA-4.0"
 LICENSE:${PN}-videos = "CC-BY-SA-4.0"
 LIC_FILES_CHKSUM = " \
-    file://LICENSE.txt;md5=54eee6bfc3d11294716613290c288c98 \
+    file://LICENSE.txt;md5=b464a800dff6eef8e582d3be6e604f4d \
     file://${COMMON_LICENSE_DIR}/AGPL-3.0-only;md5=73f1eb20517c55bf9493b7dd6e480788 \
     file://${COMMON_LICENSE_DIR}/CC-BY-SA-4.0;md5=4084714af41157e38872e798eb3fe1b1 \
 "
@@ -30,13 +30,20 @@ SRC_URI = " \
 "
 S = "${UNPACKDIR}"
 
-inherit systemd
+inherit systemd pkgconfig
+
+# libfbov.so (app/fbov.c): draws the detection boxes on a C thread for gdkpixbufoverlay
+DEPENDS = "cairo glib-2.0 gdk-pixbuf"
 
 # where everything lives on the target; run_demo_qt.sh works relative to its own folder
 APPDIR = "/opt/ara-demos/future-beets"
 
 do_configure[noexec] = "1"
-do_compile[noexec] = "1"
+
+do_compile() {
+    ${CC} ${CFLAGS} ${LDFLAGS} -shared -fPIC -o ${B}/libfbov.so ${S}/app/fbov.c \
+        $(pkg-config --cflags --libs cairo gobject-2.0 gdk-pixbuf-2.0)
+}
 
 do_install() {
     install -d ${D}${APPDIR}/assets ${D}${APPDIR}/ara576hwc/model ${D}${APPDIR}/videos576
@@ -45,6 +52,7 @@ do_install() {
         install -m 0644 ${S}/app/$f ${D}${APPDIR}/
     done
     install -m 0755 ${S}/app/run_demo_qt.sh ${S}/app/run_demo.sh ${D}${APPDIR}/
+    install -m 0755 ${B}/libfbov.so ${D}${APPDIR}/
     install -m 0644 ${S}/app/assets/future_electronics_logo.svg ${D}${APPDIR}/assets/
 
     # Ara240 model (compiled by dvrun) and its quantisation parameters
@@ -67,7 +75,7 @@ PACKAGES =+ "${PN}-model ${PN}-videos"
 FILES:${PN} = " \
     ${APPDIR}/*.py \
     ${APPDIR}/*.sh \
-    ${APPDIR}/*.json \
+    ${APPDIR}/*.json     ${APPDIR}/libfbov.so \
     ${APPDIR}/assets \
     ${bindir}/future-beets \
     ${systemd_system_unitdir}/future-beets.service \
@@ -97,7 +105,7 @@ RDEPENDS:${PN} = " \
     gstreamer1.0-plugins-base-app \
     gstreamer1.0-plugins-base-playback \
     gstreamer1.0-plugins-base-videoconvertscale \
-    gstreamer1.0-plugins-good-cairo \
+    gstreamer1.0-plugins-good-gdkpixbuf \
     gstreamer1.0-plugins-good-isomp4 \
     gstreamer1.0-plugins-good-jpeg \
     gstreamer1.0-plugins-good-multifile \

@@ -1,5 +1,5 @@
 [Unit]
-Description=Future Beets the weeds (i.MX95 + Kinara Ara240 weed detection demo)
+Description=Future Beets the Weeds (i.MX95 + Kinara Ara240 weed detection demo)
 After=weston.service ara2-proxy.service
 Requires=weston.service
 Wants=ara2-proxy.service

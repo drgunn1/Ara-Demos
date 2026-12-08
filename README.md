@@ -14,12 +14,12 @@ each demo installs as a package with its own command and systemd service.
 
 | | Demo | AI workload | What it shows |
 |---|---|---|---|
-| 🌱 | [**Future Beets the weeds**](#-future-beets-the-weeds) | YOLO11s-pose, int8, 1024×576 | Real-time precision agriculture: finds sugar beets and weeds in video and gives a laser aim point for each weed |
+| 🌱 | [**Future Beets the Weeds**](#-future-beets-the-weeds) | YOLO11s-pose, int8, 1024×576 | Real-time precision agriculture: finds sugar beets and weeds in video and gives a laser aim point for each weed |
 | 🛡️ | [**Agentic AI Network Monitoring System**](#%EF%B8%8F-futurenxp-agentic-ai-network-monitoring-system) | Qwen2.5-7B-Instruct LLM + MCP tools | Building-automation security: detects BACnet network anomalies and lets you ask an AI agent about them in plain language |
 
 ---
 
-## 🌱 Future Beets the weeds
+## 🌱 Future Beets the Weeds
 
 A Qt (PySide6) application for laser weeding. A fine-tuned **YOLO11s-pose** model finds sugar beets and
 weeds in each frame and returns a laser **aim point** on every weed.

@@ -12,6 +12,7 @@ Every ctypes call releases the GIL, unlike the PyGObject copies.
 """
 import contextlib
 import ctypes as C
+import os
 
 import numpy as np
 
@@ -202,6 +203,41 @@ def set_overlay_image(element, rgba, width, height, stride, x=0, y=0, show_w=0, 
                           b"offset-x", C.c_int(x), b"offset-y", C.c_int(y),
                           b"overlay-width", C.c_int(show_w), b"overlay-height", C.c_int(show_h), C.c_void_p(0))
     _gobject.g_object_unref(pb)  # the element keeps its own reference
+
+
+# libfbov.so (fbov.c): draws the boxes on a C thread, see draw_boxes. Built next to this file; when
+# it is missing the demo draws with pycairo instead (same picture, but it costs aim time).
+try:
+    _fbov = C.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "libfbov.so"))
+    _fbov.fbov_submit.argtypes = [C.c_void_p, C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_double, C.c_int]
+    _fbov.fbov_submit.restype = None
+    _fbov.fbov_wait.restype = None
+except OSError:
+    _fbov = None
+HAVE_FBOV = _fbov is not None
+
+
+def draw_boxes(element, dets, W, H, scale, labels=True):
+    """Queue detections (float32 [n, 8]: x1 y1 x2 y2 score class kx ky, in pixels of a W x H
+    frame) for gdkpixbufoverlay's image, scaled by `scale`. Returns at once: a C thread draws the
+    newest boxes and sets the image. False when libfbov.so isn't there."""
+    if _fbov is None:
+        return False
+    d = np.ascontiguousarray(dets, np.float32).reshape(-1, 8)
+    _fbov.fbov_submit(gobject_ptr(element), d.ctypes.data, len(d), W, H, scale, int(labels))
+    return True
+
+
+def wait_boxes():
+    """Block until the boxes queued so far have been drawn and set (GIL released meanwhile)."""
+    if _fbov is not None:
+        _fbov.fbov_wait()
+
+
+def release_boxes():
+    """Before the overlay element goes away: the C thread drops its reference to it."""
+    if _fbov is not None:
+        _fbov.fbov_release()
 
 
 def frames_rendered(sink):

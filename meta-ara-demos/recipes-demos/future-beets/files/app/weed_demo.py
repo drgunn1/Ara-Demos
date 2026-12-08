@@ -4,7 +4,7 @@
   H.264 file -> v4l2h264dec (VPU) -> BGRx -> tee
      |- inference: [per-video zoom/crop] letterbox -> RGB -> int8 quantise (-> CHW for planar models) -> tensor_filter(ara2) -> appsink
      |             -> decode.py (int8, per-class thresholds) -> latest detections
-     '- display:   cairooverlay (boxes, aim-point crosshairs, HUD) -> waylandsink fullscreen
+     '- display:   gdkpixbufoverlay (boxes + aim-point crosshairs drawn in C by libfbov.so; HUD by pycairo) -> waylandsink fullscreen
 
 The inference branch is leaky (always the newest frame), so playback runs at video rate and
 overlays are from the most recent completed inference (typically 1-2 frames behind).
@@ -42,6 +42,7 @@ gi.require_version("GstPbutils", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 
+import cairo  # noqa: E402
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
@@ -53,6 +54,14 @@ import sources  # noqa: E402
 HW_METRICS = "/usr/libexec/ara2/scripts/hw_metrics.out"  # what ara2-metrics runs
 
 SLOT = {64: 0, 2: 1, 3: 2}  # channels -> box / cls / kpt
+DISPLAY_MAX_W = 1280  # wider frames are scaled down on the display branch before the overlay
+CV_THREADS = cv2.getNumThreads()  # OpenCV's default: one worker per core
+
+
+def rgba(cr, r, g, b, a):
+    """cairo colour for the overlay image: cairo's ARGB32 is B,G,R,A in memory and GdkPixbuf
+    reads R,G,B,A, so red and blue are swapped here instead of converting every image."""
+    cr.set_source_rgba(b, g, r, a)
 
 
 def _die_with_parent():
@@ -75,13 +84,22 @@ class Demo:
         # headless: inference and stats only; the display branch ends in a fakesink (no colour
         # conversion, overlay drawing, G2D scaling or Wayland output)
         self.headless = bool(getattr(a, "headless", False))
-        self.draw_times = []  # display frame times (for a display-rate readout)
+        self.disp = []  # (time, frames rendered by the display sink): display-rate readout
+        self.ov = self.disp_sink = None
         # paused live camera: frames are dropped at the tee and the paused one is kept, so it can
         # be sent again to redraw it (boxes on / off); see freeze()
         self.freeze_lock = threading.Lock()
         self.freeze_probe = None
         self.frozen = None  # GstBuffer* (ctypes) of the paused frame
         self.redraw_frozen = False
+        self.ov_wh = None  # frame size at the overlay (display branch)
+        # the overlay image is drawn on its own thread (overlay_loop), not on the thread that
+        # decodes results: drawing there delayed every aim point (~70 ms on busy scenes)
+        self.ov_lock = threading.Lock()
+        self.ov_event = threading.Event()
+        threading.Thread(target=self.overlay_loop, daemon=True, name="overlay").start()
+        self.skipped = 0  # NPU results not decoded because newer ones were already done (stale)
+        GLib.timeout_add(500, lambda: self.display_fps() is not None or True)
         self.shapes = None
         self.inf_times = []
         self.dec_ms = 0.0
@@ -90,7 +108,6 @@ class Demo:
         self.idx = 0
         self.loop = GLib.MainLoop()
         self.total_inf = 0
-        self.skipped = 0  # NPU results not decoded because newer ones were already done (stale)
         self.pre_ms = 0.0
         self.paused = False
         self.show_boxes = True
@@ -143,7 +160,14 @@ class Demo:
         # streams + 3 frames: one per stream in the NPU, the waiting one, the one being written, spare
         shape = (self.in_h, self.in_w, 3) if self.hwc else (3, self.in_h, self.in_w)
         self.ring = gstfast.Ring(self.a.streams + 3, shape, fill=self.lut[114])
+        self.frame_wh = (W, H)
+        self.ov_wh = (W, H) if W <= DISPLAY_MAX_W else (DISPLAY_MAX_W, round(H * DISPLAY_MAX_W / W / 16) * 16)
         headless = self.headless and not self.a.out_dir
+        # OpenCV splits pre-processing (cv2.LUT, 4 ms) over every core and waits for the slowest
+        # part. With video on, the display branch keeps a core or two busy (blending the boxes),
+        # and those waits grew pre/post-processing until frame->aim reached ~70 ms on busy clips.
+        # One thread: ~10 ms, but steady. Headless leaves the cores free, so it uses them all.
+        cv2.setNumThreads(CV_THREADS if headless else 1)
         if self.a.out_dir:
             os.makedirs(self.a.out_dir, exist_ok=True)
             sink = f"videoconvert ! jpegenc quality=85 ! multifilesink location={self.a.out_dir}/{self.idx:02d}_frame_%05d.jpg"
@@ -152,11 +176,17 @@ class Demo:
         if headless:
             # sync=true keeps files at their own frame rate, as the screen did
             display = "t. ! queue name=dq max-size-buffers=2 leaky=downstream ! fakesink name=hs sync=true"
-            self.frame_wh = (W, H)  # no overlay to report it
         else:
-            display = (f"t. ! queue name=dq max-size-buffers=2 leaky=downstream ! videoconvert ! "
-                       f"video/x-raw,format=BGRx ! cairooverlay name=ov ! {sink}")
-        self.draw_times = []
+            # The overlay is an image Python draws when detections change (build_overlay); the
+            # element blends it in C, so no Python runs per displayed frame (see build_overlay).
+            # Large camera frames are scaled down first on the G2D (about the size shown anyway):
+            # the G2D writes a new buffer, so the overlay doesn't copy the frame (shared with the
+            # inference branch) before drawing, and blends 2.25x fewer pixels than at 1920x1080.
+            dw, dh = self.ov_wh
+            scale = "" if (dw, dh) == (W, H) else f"imxvideoconvert_g2d ! video/x-raw,format=BGRx,width={dw},height={dh} ! "
+            display = (f"t. ! queue name=dq max-size-buffers=2 leaky=downstream ! {scale}videoconvert ! "
+                       f"video/x-raw,format=BGRx ! gdkpixbufoverlay name=ov ! {sink}")
+        self.disp = []
         dims = f"3:{self.in_w}:{self.in_h}:1" if self.hwc else f"{self.in_w}:{self.in_h}:3:1"  # innermost first
         tensor_caps = f"other/tensors,num_tensors=1,format=static,dimensions={dims},types=int8,framerate=0/1"
         desc = (
@@ -201,12 +231,14 @@ class Demo:
         p.get_by_name("pre").connect("new-sample", self.on_frame)
         for i in range(n):
             p.get_by_name(f"inf{i}").connect("new-sample", self.on_tensor)
-        ov = p.get_by_name("ov")
+        self.disp_sink = self.find_display_sink(p)
+        ov = self.ov = p.get_by_name("ov")
         if ov is not None:
-            ov.connect("caps-changed", self.on_caps)
-            ov.connect("draw", self.on_draw)
-            # pointer / touch / key events from the display travel upstream through the overlay
-            ov.get_static_pad("src").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self.on_nav)
+            gstfast.set_overlay_image(ov, bytes(4), 1, 1, 4)  # empty (one transparent pixel)
+            # No Python on the display thread (pad probes, caps-notify, Python-wrapped pixbufs):
+            # it would wait for the GIL every frame (late frames are dropped), and waiting for it
+            # while holding the element's lock deadlocks. Input comes from /dev/input instead
+            # (the i.MX waylandsink sends no navigation events).
         bus = p.get_bus()
         bus.add_signal_watch()
         bus.connect("message", self.on_msg)
@@ -226,6 +258,8 @@ class Demo:
         with self.lock:
             self.dets, self.frame_wh = [], None
             self.stamps, self.lags, self.lag = {}, [], None
+        self.ov = self.disp_sink = None
+        gstfast.release_boxes()
         self.unfreeze()
         self.paused = False
         self.pipe = self.build(path)
@@ -233,19 +267,6 @@ class Demo:
         return False
 
     # ---------------- play / pause ----------------
-    def on_nav(self, pad, info):
-        ev = info.get_event()
-        if ev.type == Gst.EventType.NAVIGATION:
-            t = GstVideo.Navigation.event_get_type(ev)
-            N = GstVideo.NavigationEventType
-            if t in (N.MOUSE_BUTTON_PRESS, getattr(N, "TOUCH_DOWN", None)):
-                GLib.idle_add(self.toggle_pause)
-            elif t == N.KEY_PRESS:
-                ok, key = GstVideo.Navigation.event_parse_key_event(ev)
-                if ok and key in ("space", " ", "p", "P", "KP_Space"):
-                    GLib.idle_add(self.toggle_pause)
-        return Gst.PadProbeReturn.OK
-
     def start_input(self):
         """Watch /dev/input/event* for a left click, touch or Space / P key press."""
         import glob
@@ -322,6 +343,8 @@ class Demo:
         return False
 
     def redraw_paused(self):
+        self.build_overlay()  # boxes / buttons / PAUSED changed
+        gstfast.wait_boxes()  # drawn on libfbov's thread: be sure it's set before the frame is re-sent
         if self.paused and self.freeze_probe is not None:  # live camera: send the kept frame again
             self.redraw_frozen = True
             return
@@ -367,6 +390,7 @@ class Demo:
         else:
             # let the frame being drawn now carry the PAUSED marker, then freeze on it
             self.paused = True
+            self.build_overlay()
             GLib.timeout_add(40, lambda: self.apply_pause(pipe) and False)
             print("paused", flush=True)
         return False  # also a GLib source callback
@@ -435,8 +459,8 @@ class Demo:
     def report(self):
         t = self.inf_times
         fps = (len(t) - 1) / (t[-1] - t[0]) if len(t) > 2 else 0
-        d = self.draw_times
-        disp = "off (headless)" if self.headless else f"{(len(d) - 1) / (d[-1] - d[0]):.0f} fps" if len(d) > 2 else "--"
+        dfps = self.display_fps()
+        disp = "off (headless)" if self.headless else "--" if dfps is None else f"{dfps:.0f} fps"
         print(f"  {self.name}: zoom {self.zoom or 'fit'}, streams {self.a.streams}, inference {fps:.1f} FPS, {self.inf_ms:.1f} ms/frame, NPU {self.npu_util}%, pre {self.pre_ms:.1f} ms, post {self.dec_ms:.1f} ms, stale skipped {self.skipped}, display {disp}, last frame {self.counts()}", flush=True)
         if self.lag:
             L = self.lag
@@ -574,66 +598,168 @@ class Demo:
                 st["aim"] = t_aim
                 self._lag_done(st)
             self.inf_times = (self.inf_times + [now])[-60:]
+        if gstfast.HAVE_FBOV and not self.hud and not self.cropped:
+            self.build_overlay()  # boxes only: handed to libfbov's C thread, returns at once
+        else:
+            self.ov_event.set()  # HUD / crop outline: pycairo on the overlay thread (overlay_loop)
         self.total_inf += 1
         return Gst.FlowReturn.OK
 
     # ---------------- overlay ----------------
-    def on_caps(self, ov, caps):
-        st = caps.get_structure(0)
-        self.frame_wh = (st.get_value("width"), st.get_value("height"))
+    @staticmethod
+    def find_display_sink(p):
+        it = p.iterate_sinks()
+        while True:
+            res, el = it.next()
+            if res != Gst.IteratorResult.OK:
+                return None
+            if el.get_factory().get_name() in ("waylandsink", "fakesink", "multifilesink", "glimagesink", "autovideosink"):
+                return el
+
+    def display_fps(self):
+        """Frames per second the display sink actually rendered (its own counter: no per-frame
+        Python). Sampled every 0.5 s, rate over the last ~2 s; None until known."""
+        sink = self.disp_sink
+        if sink is None:
+            return None
+        n = gstfast.frames_rendered(sink)
+        if n is None:
+            return None
+        now = time.perf_counter()
+        self.disp = [x for x in self.disp if now - x[0] < 2.0] + [(now, n)]
+        t0, n0 = self.disp[0]
+        return (n - n0) / (now - t0) if now - t0 > 0.4 and not self.paused else None
 
     def counts(self):
         with self.lock:
             d = list(self.dets)
         return {n: sum(x[5] == c for x in d) for c, n in enumerate(NAMES)}
 
-    def on_draw(self, ov, cr, ts, dur):
-        if not self.frame_wh:
+    def overlay_loop(self):
+        """Overlay thread: redraws the overlay image after new detections. Requests that arrive
+        while it is drawing are merged into one redraw with the newest detections."""
+        while True:
+            self.ov_event.wait()
+            self.ov_event.clear()
+            try:
+                self.build_overlay()
+            except Exception as e:  # keep the thread alive
+                print(f"overlay: {e!r}", flush=True)
+
+    def build_overlay(self):
+        with self.ov_lock:  # also called on the main thread (pause / buttons)
+            self._build_overlay()
+
+    def _build_overlay(self):
+        """Draw the boxes / crosshairs / HUD into an image and hand it to gdkpixbufoverlay.
+
+        They used to be drawn in a cairooverlay "draw" callback for every displayed frame. That
+        took ~14 ms on the A55 although the drawing itself is ~1.5 ms: each pycairo call gives the
+        GIL away and must win it back from the pre/post-processing and Qt threads, so frames
+        reached waylandsink late and ~1 in 3 was dropped (40 of 60 fps shown: jerky video).
+        Now the image is drawn when the detections change (on the overlay thread) or a button
+        changes it, and the element blends it in C: the display thread runs no Python.
+        Boxes alone (the Qt app) are drawn and set by a C thread in libfbov.so (fbov.c): pycairo's
+        few hundred calls per update each had to win the GIL back from the decode thread, and
+        setting the image waits for the element's blend; together they added 20-40 ms to every aim
+        point. The HUD and crop outline still use pycairo below, on the overlay thread."""
+        ov = self.ov
+        if ov is None:
             return
-        W, H = self.frame_wh
+        wh, ovwh = self.frame_wh, self.ov_wh
+        if not wh or not ovwh:
+            return
+        with self.lock:
+            dets, times = list(self.dets), list(self.inf_times)
+        if not (dets and self.show_boxes) and not self.cropped and not self.hud:
+            gstfast.set_overlay_image(ov, bytes(4), 1, 1, 4)
+            return
+        W, H = wh
+        if not self.hud and not self.cropped:  # the usual case (Qt app): boxes only, drawn in C
+            px, py = self.pad_x, self.pad_y
+            sx, sy = self.lb_scale
+            cx0, cy0 = self.crop[:2]
+            boxes = [((x1 - px) / sx + cx0, (y1 - py) / sy + cy0, (x2 - px) / sx + cx0, (y2 - py) / sy + cy0,
+                      sc, c, (kx - px) / sx + cx0, (ky - py) / sy + cy0)
+                     for x1, y1, x2, y2, sc, c, kx, ky, kv in (dets if self.show_boxes else ())]
+            if gstfast.draw_boxes(ov, np.array(boxes, np.float32), W, H, ovwh[0] / W):
+                return
+        # record the drawing, then rasterise only the part that has ink: the element blends every
+        # pixel of its image into every frame (a full 1024x576 image cost ~7.5 ms a frame)
+        rec = cairo.RecordingSurface(cairo.CONTENT_COLOR_ALPHA, None)
+        self.render(cairo.Context(rec), wh, dets, times)
+        ex, ey, ew, eh = rec.ink_extents()
+        x0, y0 = max(0, int(ex) - 2), max(0, int(ey) - 2)
+        x1, y1 = min(W, int(ex + ew) + 3), min(H, int(ey + eh) + 3)
+        if ew <= 0 or eh <= 0 or x1 <= x0 or y1 <= y0:
+            gstfast.set_overlay_image(ov, bytes(4), 1, 1, 4)
+            return
+        # drawn in source-frame coordinates; the display branch may be scaled down (ov_wh)
+        sc = ovwh[0] / W
+        ox, oy = round(x0 * sc), round(y0 * sc)
+        iw, ih = max(1, min(ovwh[0] - ox, round((x1 - x0) * sc))), max(1, min(ovwh[1] - oy, round((y1 - y0) * sc)))
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, iw, ih)
+        cr = cairo.Context(surf)
+        cr.scale(sc, sc)
+        cr.set_source_surface(rec, -x0, -y0)
+        cr.paint()
+        surf.flush()
+        # through ctypes, not PyGObject: see gstfast.set_overlay_image (deadlock otherwise)
+        gstfast.set_overlay_image(ov, surf.get_data(), iw, ih, surf.get_stride(), ox, oy)
+
+    def render(self, cr, wh, dets, times):
+        W, H = wh
         px, py = self.pad_x, self.pad_y
         sx, sy = self.lb_scale
         cx0, cy0, cw, ch = self.crop
-        with self.lock:
-            dets, times = list(self.dets), list(self.inf_times)
         lw = max(1.5, W / 450)
         cr.select_font_face("Sans", 0, 1)
+        weeds, beets = [], []
         for x1, y1, x2, y2, sc, c, kx, ky, kv in dets if self.show_boxes else ():
             x1, x2, kx = (x1 - px) / sx + cx0, (x2 - px) / sx + cx0, (kx - px) / sx + cx0
             y1, y2, ky = (y1 - py) / sy + cy0, (y2 - py) / sy + cy0, (ky - py) / sy + cy0
-            if c == 1:  # weed: red box + laser crosshair
-                cr.set_source_rgba(1, 0.15, 0.1, 0.95)
-                cr.set_line_width(lw * 1.4)
+            (weeds if c == 1 else beets).append((x1, y1, x2, y2, sc, kx, ky))
+        if beets:  # sugar beets: thin green boxes
+            rgba(cr, 0.2, 1, 0.3, 0.85)
+            cr.set_line_width(lw)
+            for x1, y1, x2, y2, *_ in beets:
                 cr.rectangle(x1, y1, x2 - x1, y2 - y1)
-                cr.stroke()
+            cr.stroke()
+        if weeds:  # weeds: red boxes + laser crosshairs
+            rgba(cr, 1, 0.15, 0.1, 0.95)
+            cr.set_line_width(lw * 1.4)
+            for x1, y1, x2, y2, *_ in weeds:
+                cr.rectangle(x1, y1, x2 - x1, y2 - y1)
+            cr.stroke()
+            rgba(cr, 1, 1, 0, 1)
+            cr.set_line_width(lw)
+            cr.save()  # circles are the costly part: coarser curves, faster anti-aliasing (~2x)
+            cr.set_tolerance(0.5)
+            cr.set_antialias(cairo.ANTIALIAS_FAST)
+            for x1, y1, x2, y2, sc, kx, ky in weeds:
                 r = max(6, 0.25 * min(x2 - x1, y2 - y1))
-                cr.set_source_rgba(1, 1, 0, 1)
-                cr.set_line_width(lw)
+                cr.new_sub_path()
                 cr.arc(kx, ky, r, 0, 6.2832)
                 cr.move_to(kx - 1.6 * r, ky)
                 cr.line_to(kx + 1.6 * r, ky)
                 cr.move_to(kx, ky - 1.6 * r)
                 cr.line_to(kx, ky + 1.6 * r)
-                cr.stroke()
-                label = f"weed {sc:.2f}"
-                cr.set_source_rgba(1, 0.15, 0.1, 1)
-            else:  # sugar beet: thin green box
-                cr.set_source_rgba(0.2, 1, 0.3, 0.85)
-                cr.set_line_width(lw)
-                cr.rectangle(x1, y1, x2 - x1, y2 - y1)
-                cr.stroke()
-                label = f"beet {sc:.2f}"
-            cr.set_font_size(max(10, W / 70))
-            cr.move_to(x1 + 2, max(y1 - 3, 12))
-            cr.show_text(label)
+            cr.stroke()
+            cr.restore()
+        cr.set_font_size(max(10, W / 70))
+        for boxes, name, col in ((beets, "beet", (0.2, 1, 0.3, 0.85)), (weeds, "weed", (1, 0.15, 0.1, 1))):
+            if boxes:  # show_text: ~10x cheaper than text_path + fill
+                rgba(cr, *col)
+                for x1, y1, x2, y2, sc, *_ in boxes:
+                    cr.move_to(x1 + 2, max(y1 - 3, 12))
+                    cr.show_text(f"{name} {sc:.2f}")
         if self.cropped:  # region the model sees
-            cr.set_source_rgba(1, 1, 1, 0.7)
+            rgba(cr, 1, 1, 1, 0.7)
             cr.set_line_width(max(1, W / 600))
             cr.set_dash([8, 6])
             cr.rectangle(cx0, cy0, cw, ch)
             cr.stroke()
             cr.set_dash([])
-        self.draw_times = (self.draw_times + [time.perf_counter()])[-60:]
         if not self.hud:
             return
         # HUD
@@ -649,10 +775,10 @@ class Demo:
         )
         fs = max(12, W / 60)
         cr.set_font_size(fs)
-        cr.set_source_rgba(0, 0, 0, 0.6)
+        rgba(cr, 0, 0, 0, 0.6)
         cr.rectangle(0, 0, W, fs * 2.7)
         cr.fill()
-        cr.set_source_rgba(1, 1, 1, 1)
+        rgba(cr, 1, 1, 1, 1)
         for i, line in enumerate(lines):
             cr.move_to(fs * 0.4, fs * (1.15 + 1.25 * i))
             cr.show_text(line)
@@ -670,10 +796,10 @@ class Demo:
         x0 = max(1.6 * r, widths[0] / 2 + 8)
         for i, key in enumerate(keys):
             cx = x0 + gap * i
-            cr.set_source_rgba(0, 0, 0, 0.55)
+            rgba(cr, 0, 0, 0, 0.55)
             cr.arc(cx, cy, r, 0, 6.2832)
             cr.fill()
-            cr.set_source_rgba(1, 1, 1, 0.95)
+            rgba(cr, 1, 1, 1, 0.95)
             if i == 0 and self.paused:  # play triangle
                 cr.move_to(cx - r * 0.35, cy - r * 0.5)
                 cr.line_to(cx + r * 0.55, cy)
@@ -687,10 +813,10 @@ class Demo:
                 cr.fill()
             elif i == 2:  # close: an X, red disc while waiting for the confirming click
                 if armed:
-                    cr.set_source_rgba(0.85, 0.1, 0.1, 0.95)
+                    rgba(cr, 0.85, 0.1, 0.1, 0.95)
                     cr.arc(cx, cy, r, 0, 6.2832)
                     cr.fill()
-                    cr.set_source_rgba(1, 1, 1, 1)
+                    rgba(cr, 1, 1, 1, 1)
                 cr.set_line_width(max(2, r / 6))
                 d = r * 0.4
                 cr.move_to(cx - d, cy - d)
@@ -701,22 +827,22 @@ class Demo:
             else:  # boxes: a box with an aim point, struck through when off
                 cr.set_line_width(max(1.5, r / 9))
                 if self.show_boxes:
-                    cr.set_source_rgba(1, 0.3, 0.25, 1)
+                    rgba(cr, 1, 0.3, 0.25, 1)
                 cr.rectangle(cx - r * 0.5, cy - r * 0.4, r, r * 0.8)
                 cr.stroke()
                 cr.arc(cx, cy, r * 0.12, 0, 6.2832)
                 cr.fill()
                 if not self.show_boxes:
-                    cr.set_source_rgba(1, 1, 1, 0.95)
+                    rgba(cr, 1, 1, 1, 0.95)
                     cr.move_to(cx - r * 0.65, cy + r * 0.65)
                     cr.line_to(cx + r * 0.65, cy - r * 0.65)
                     cr.stroke()
-            cr.set_source_rgba(0, 0, 0, 0.6)  # key hint under the button
+            rgba(cr, 0, 0, 0, 0.6)  # key hint under the button
             cr.set_font_size(lab)
             ext = cr.text_extents(key)
             cr.rectangle(cx - ext.width / 2 - 3, cy + r + 2, ext.width + 6, lab * 1.3)
             cr.fill()
-            cr.set_source_rgba(1, 1, 1, 0.95)
+            rgba(cr, 1, 1, 1, 0.95)
             cr.move_to(cx - ext.width / 2, cy + r + 2 + lab)
             cr.show_text(key)
         x = x0 + gap * 2 + r * 1.6
@@ -724,7 +850,7 @@ class Demo:
         msgs = (["PAUSED"] if self.paused else []) + ([] if self.show_boxes else ["boxes off"])
         msgs += ["middle-click again to close"] if armed else []
         if msgs:
-            cr.set_source_rgba(1, 1, 1, 0.95)
+            rgba(cr, 1, 1, 1, 0.95)
             cr.move_to(x, cy + fs * 0.45)
             cr.show_text("   ".join(msgs))
 

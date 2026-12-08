@@ -1,4 +1,4 @@
-Future Beets the weeds - i.MX95 + Kinara Ara240 weed detection demo
+Future Beets the Weeds - i.MX95 + Kinara Ara240 weed detection demo
 ====================================================================
 
 This package has three parts with different licences.

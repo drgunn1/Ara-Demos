@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Future Beets the weeds: Qt front end for the i.MX95 + Ara240 weed / sugar beet demo.
+"""Future Beets the Weeds: Qt front end for the i.MX95 + Ara240 weed / sugar beet demo.
 
 The GStreamer / Ara240 engine is weed_demo.Demo (VPU decode -> G2D -> int8 -> 2x tensor_filter(ara2)
--> decode on the A55). The video and its detection boxes (cairooverlay) are drawn by waylandsink
+-> decode on the A55). The video and its detection boxes (gdkpixbufoverlay) are drawn by waylandsink
 straight into a native child surface of this Qt window, so no video frame passes through Python
 or Qt (PySide6 holds the GIL while Qt paints, which starved the inference threads when Qt drew the
 frames). Qt draws everything else: title, logo, statistics, buttons and the info page.
@@ -42,7 +42,7 @@ from weed_demo import GLib, Gst  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGO = os.path.join(HERE, "assets", "future_electronics_logo.svg")
-TITLE = "Future Beets the weeds"
+TITLE = "Future Beets the Weeds"
 GREEN, DARK_GREEN = "#00ab67", "#008348"
 
 INFO_HTML = f"""
@@ -573,8 +573,7 @@ class Window(QWidget):
         with d.lock:
             dets, times = list(d.dets), list(d.inf_times)
         fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 2 and not d.paused else 0.0
-        pt = d.draw_times
-        dfps = (len(pt) - 1) / (pt[-1] - pt[0]) if len(pt) > 2 and not d.paused else 0.0
+        dfps = d.display_fps() or 0.0  # the display sink's own count of rendered frames
         nw = sum(x[5] == 1 for x in dets)
         self.vals["weeds"].setText(str(nw))
         self.vals["beets"].setText(str(len(dets) - nw))

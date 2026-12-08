@@ -1,5 +1,5 @@
 #!/bin/sh
-# "Future Beets the weeds" Qt app on the main (Weston) display: video + boxes in the window,
+# "Future Beets the Weeds" Qt app on the main (Weston) display: video + boxes in the window,
 # statistics panel, Play/Pause, Boxes, Info and Close buttons (keys: Space/P, W, I, Esc/Q).
 # Stop from a shell with: pkill -f "python3 [w]eed_demo_qt"
 # Previous overlay-only demo: ./run_demo.sh
