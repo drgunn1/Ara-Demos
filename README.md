@@ -1,9 +1,9 @@
 # Ara-Demos
 
-**Edge AI demos for the Kinara Ara240 DNPU on NXP i.MX95, packaged as a Yocto layer.**
+**Edge AI demos for the NXP Ara240 DNPU on the i.MX95, packaged as a Yocto layer.**
 
 ![Platform](https://img.shields.io/badge/SoC-NXP_i.MX95-blue)
-![Accelerator](https://img.shields.io/badge/NPU-Kinara_Ara240-orange)
+![Accelerator](https://img.shields.io/badge/NPU-NXP_Ara240-orange)
 ![Board](https://img.shields.io/badge/Board-FRDM--IMX95--PRO-blue)
 ![Yocto](https://img.shields.io/badge/Yocto-wrynose-purple)
 ![BSP](https://img.shields.io/badge/BSP-imx--yocto--bsp_6.18.37--2.1.0-purple)
@@ -108,7 +108,7 @@ Then open **`http://<board-ip>:8080`**.
 
 ### Hardware
 
-- NXP **FRDM-IMX95-PRO** (tested) with a **Kinara Ara240** DNPU
+- NXP **FRDM-IMX95-PRO** (tested) with an **NXP Ara240** DNPU
 - Optional cameras for Future Beets: any USB UVC webcam, or a MIPI **OS08A20** (boot with
   `imx95-19x19-frdm-pro-os08a20-isp.dtb`)
 

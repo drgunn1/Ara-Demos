@@ -204,6 +204,20 @@ def qparams_from_ioparams(path):
     return [(m[f"{b}{i}"]["outputScale"], m[f"{b}{i}"]["offset"]) for b in ("box", "cls", "kpt") for i in range(len(STRIDES))]
 
 
+def tflite_io(path):
+    """For an int8 TFLite model (the i.MX95 Neutron build): output qparams in decode() order,
+    input (scale, zero_point) and input shape. x = (q - zero_point) * scale, as for the Ara240."""
+    try:
+        from tflite_runtime.interpreter import Interpreter
+    except ImportError:
+        from ai_edge_litert.interpreter import Interpreter
+    it = Interpreter(model_path=path)  # tensor details only: nothing is allocated or run
+    m = {o["name"]: o["quantization"] for o in it.get_output_details()}
+    names = [f"{b}{i}" for b in ("box", "cls", "kpt") for i in range(len(STRIDES))]
+    inp = it.get_input_details()[0]
+    return [tuple(m[n]) for n in names], tuple(inp["quantization"]), [int(v) for v in inp["shape"]]
+
+
 def preprocess(path, imgsz=1024):
     bgr = cv2.imread(path)
     bgr = cv2.resize(bgr, (imgsz, imgsz)) if bgr.shape[:2] != (imgsz, imgsz) else bgr

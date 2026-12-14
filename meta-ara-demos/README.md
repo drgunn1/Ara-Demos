@@ -1,6 +1,6 @@
 # meta-ara-demos
 
-Demo applications for the Kinara Ara240 DNPU on NXP i.MX95 boards (tested on the FRDM-IMX95-PRO,
+Demo applications for the NXP Ara240 DNPU on i.MX95 boards (tested on the FRDM-IMX95-PRO,
 BSP imx-yocto-bsp 6.18.37-2.1.0, Yocto "wrynose", DISTRO fsl-imx-xwayland).
 
 ## Recipes
@@ -9,6 +9,7 @@ BSP imx-yocto-bsp 6.18.37-2.1.0, Yocto "wrynose", DISTRO fsl-imx-xwayland).
 |---|---|---|
 | `future-beets` | `future-beets` | "Future Beets the Weeds": Qt demo that finds sugar beets and weeds and aims a laser at each weed |
 | `future-beets-model` | `future-beets-model` | its Ara240 model (17.6 MB) |
+| `future-beets-neutron-model` | `future-beets-neutron-model` | the same model for the i.MX95's eIQ Neutron NPU (10 MB), for `future-beets --neutron` |
 | `future-beets-videos` | `future-beets-videos` | its video clips (58 MB) |
 | `future-agentic-nms` | `future-agentic-nms`, `future-agentic-nms-capture` | "Future/NXP Agentic AI Network Monitoring System": BACnet anomaly detection with a web dashboard and an AI agent (Qwen2.5-7B on the Ara240) |
 | `ara-demos-update` | `ara-demos-update` | the boards' update feed (apt source + signing key) and the `ara-demos-update` command; see [Updates](#updates) |
@@ -42,13 +43,24 @@ meta-imx/meta-imx-bsp + meta-freescale (imx-gst1.0-plugin, libcamera).
 ## Running
 
 ```sh
-future-beets                         # full screen on the Weston display
+future-beets                         # full screen on the Weston display (asks which NPU first)
 future-beets --windowed              # in a window
 future-beets --headless              # inference and statistics only, no video on screen
 future-beets --clips 2               # two videos side by side (--clips 4: 2x2 mosaic; --quad = --clips 4)
 future-beets --clips 2 --video 1=camera --video 2=all   # a camera next to the clips
+future-beets --npu ara240            # no NPU question: the Ara240 (--npu neutron or --neutron: Neutron)
 systemctl enable --now future-beets  # start now and at every boot
 ```
+
+At start-up a dialog asks which NPU runs the model: the NXP Ara240 or the i.MX95's eIQ
+Neutron NPU (Enter picks the Ara240, Esc quits). `--npu ara240`, `--npu neutron` (`--neutron`)
+skip it. `future-beets.service` (start at boot) uses `--npu ara240`, so it does not wait for an
+answer; for Neutron at boot, change its `ExecStart` to `--npu neutron`.
+
+The app draws its own arrow pointer, with its hotspot on the tip (the image's top-left pixel).
+With Qt's themed cursor, a pointer on the right or bottom edge of the screen made Weston and Qt
+trade enter/leave events for the cursor surface without end: Weston at 100% CPU and the app
+frozen. With the hotspot at (0, 0) that does not happen at any edge (tested with both NPUs).
 
 Controls: Play/Pause (Space/P), Boxes (W), Headless (H), Info (I), Close (Esc/Q), Videos at once
 (1/2/4), Tab (next video for the Source list), and a Source list with all clips, single clips, any
@@ -95,6 +107,31 @@ The stats panel shows **Capture → aim**: camera timestamp to aim point ready (
 Measured on the FRDM-IMX95-PRO: OS08A20 at 60 fps, about 45–58 ms capture → aim with the video
 shown and about 40 ms headless; Logitech C270 (USB MJPEG, 30 fps), about 78 ms either way, of
 which about 34 ms is the frame crossing USB.
+
+### Future Beets on the i.MX95's Neutron NPU (`--neutron`)
+
+`future-beets-neutron-model` (`neutron576/model.tflite`) is the same model quantised to int8 and
+compiled for the i.MX95 with the eIQ Neutron SDK: `onnx2tflite`, then `tflite-profiler` and
+`tflite-quantizer` with 100 calibration frames (softmax kept in float), then `neutron-compiler
+--target imx95`. 86% of the operators run on Neutron; the attention block's softmax and matrix
+products run on the A55 cores (XNNPACK, 2 threads). Each stream is a TFLite interpreter with NXP's
+Neutron delegate on a thread of its own (`NeutronStream` in `weed_demo.py`), not an NNStreamer
+`tensor_filter`: its TFLite filter takes one delegate, and without XNNPACK the CPU part took 115 ms
+a frame instead of about 70. Use the SDK version that matches the BSP's Neutron runtime
+(`LF_6.18.37_2.1.0`: 3.2.1); this model is from 3.2.3, which runs with a "Microcode version
+mismatch" warning; 3.3.x models hang on this BSP.
+
+Measured on the FRDM-IMX95-PRO (frame → aim point, video at 60 fps):
+
+| Videos | Inferences/s per video, Neutron | Ara240 |
+|---|---|---|
+| 1 | about 21 (about 120 ms) | about 55 (about 40 ms) |
+| 2 | about 10 | about 30 |
+| 4 | about 5 (about 245 ms) | 13-16 (about 140 ms) |
+
+Detection quality on 60 PhenoBench validation images (confidence 0.55, IoU 0.5): sugar beet
+precision 0.90 / recall 0.91 and weed 0.81 / 0.70 on Neutron, against 0.90 / 0.91 and 0.78 / 0.74
+for the float model.
 
 ## Future/NXP Agentic AI Network Monitoring System
 

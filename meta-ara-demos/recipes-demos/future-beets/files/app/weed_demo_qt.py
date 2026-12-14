@@ -38,8 +38,10 @@ os.environ.setdefault("WAYLAND_DISPLAY", "wayland-0")
 import ctypes  # noqa: E402
 
 import shiboken6  # noqa: E402
-from PySide6.QtCore import QByteArray, Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QShortcut  # noqa: E402
+from PySide6.QtCore import QByteArray, QPointF, Qt, QTimer  # noqa: E402
+from PySide6.QtGui import (  # noqa: E402
+    QColor, QCursor, QFont, QKeySequence, QPainter, QPen, QPixmap, QPolygonF, QShortcut,
+)
 from PySide6.QtSvgWidgets import QSvgWidget  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -66,10 +68,21 @@ MULTI_NAMES = {2: "side by side", 4: "2×2 mosaic"}
 LAYOUT_NAMES = {1: "1", 2: "2  (side by side)", 4: "4  (2×2)"}
 TILE_W = 768  # several videos: each video is scaled to this width on the G2D before the boxes are blended
 
+NEUTRON_HTML = """
+<h3>Running on the i.MX95's own NPU</h3>
+<p>This run uses the <b>eIQ Neutron NPU</b> inside the i.MX95 instead of the Ara240 (picked at start-up, or --neutron): the same model
+(YOLO11s-pose, 1024&times;576), quantised to int8 and compiled with the <b>eIQ Neutron SDK</b>, run by
+TensorFlow Lite with NXP's Neutron delegate. About 86% of the layers run on Neutron; the attention
+block's matrix products and softmax stay on the A55 cores. About <b>70 ms per frame</b> (about 14
+inferences a second) against about 11 ms on the Ara240; detection quality is the same as the float
+model's on PhenoBench validation images (sugar beet P 0.90 / R 0.91, weed P 0.81 / R 0.70 at 0.55).
+The notes below describe the Ara240 build.</p>
+"""
+
 INFO_HTML = f"""
 <h2 style="color:{DARK_GREEN}">{TITLE}</h2>
 <p>A camera on a tractor boom looks straight down at a sugar beet field. Every frame goes through
-a neural network on the <b>Kinara Ara240 DNPU</b>, attached to an <b>NXP i.MX95</b> over PCIe.
+a neural network on the <b>NXP Ara240 DNPU</b>, attached to an <b>NXP i.MX95</b> over PCIe.
 The network finds each plant, says whether it is a <b>sugar beet</b> (the crop) or a <b>weed</b>,
 and gives an <b>aim point</b> on every weed for a laser to kill it, with no herbicide.</p>
 
@@ -262,8 +275,9 @@ class RemoteInference:
         self.demo, self.sock = demo, sock
         a = demo.a
         self.proc = subprocess.Popen(
-            [sys.executable, os.path.join(HERE, "infer_worker.py"), "--model", a.model, "--ioparams", a.ioparams,
-             "--weed-conf", str(a.weed_conf), "--beet-conf", str(a.beet_conf), "--scales", a.scales],
+            [sys.executable, os.path.join(HERE, "infer_worker.py"), "--model", a.model]
+            + (["--ioparams", a.ioparams] if a.ioparams else [])
+            + ["--weed-conf", str(a.weed_conf), "--beet-conf", str(a.beet_conf), "--scales", a.scales],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
             preexec_fn=self.worker_init)
         threading.Thread(target=self.reader, daemon=True, name="remote-inference").start()
@@ -483,7 +497,8 @@ class Window(QWidget):
         hl.addWidget(logo)
         tb = QVBoxLayout()
         title = QLabel(TITLE, objectName="title", alignment=Qt.AlignCenter)
-        sub = QLabel("Laser weeding vision  ·  NXP i.MX95 + Kinara Ara240 DNPU", objectName="subtitle",
+        npu = "NXP i.MX95 eIQ Neutron NPU" if demo.backend == "neutron" else "NXP i.MX95 + Ara240 DNPU"
+        sub = QLabel(f"Laser weeding vision  ·  {npu}", objectName="subtitle",
                      alignment=Qt.AlignCenter)
         tb.addWidget(title)
         tb.addWidget(sub)
@@ -541,11 +556,12 @@ class Window(QWidget):
             self.vals[key] = n
         g.addLayout(cw, row, 0, 1, 2)
         row += 1
-        section("KINARA ARA240 DNPU")
+        section("NXP eIQ NEUTRON NPU" if demo.backend == "neutron" else "NXP ARA240 DNPU")
         stat("fps", "Inference rate")
         stat("infer", "Inference time")
-        stat("npu", "NPU utilisation")
-        stat("temp", "NPU temperature")
+        if demo.backend == "ara2":  # Neutron has no utilisation / temperature readout here
+            stat("npu", "NPU utilisation")
+            stat("temp", "NPU temperature")
         section("NXP i.MX95 HOST")
         stat("pre", "Pre-process")
         stat("post", "Post-process")
@@ -872,7 +888,7 @@ class Window(QWidget):
                           "QPushButton{font-size:20px; padding:10px 30px;}")
         v = QVBoxLayout(dlg)
         tb = QTextBrowser()
-        tb.setHtml(INFO_HTML)
+        tb.setHtml((NEUTRON_HTML if d.backend == "neutron" else "") + INFO_HTML)
         v.addWidget(tb)
         ver = installed_version()
         foot = QHBoxLayout()
@@ -1059,8 +1075,9 @@ class Window(QWidget):
         self.keys["fps"].setText(f"Inference rate ({len(chans)} videos)" if multi else "Inference rate")
         self.vals["fps"].setText(f"{sum(fps):.1f} FPS")
         self.vals["infer"].setText(f"{mean([x.inf_ms for x in chans]):.1f} ms")
-        self.vals["npu"].setText("--" if d.npu_util is None else f"{d.npu_util:.0f} %")
-        self.vals["temp"].setText("--" if d.npu_temp is None else f"{d.npu_temp:.0f} °C")
+        if "npu" in self.vals:
+            self.vals["npu"].setText("--" if d.npu_util is None else f"{d.npu_util:.0f} %")
+            self.vals["temp"].setText("--" if d.npu_temp is None else f"{d.npu_temp:.0f} °C")
         self.vals["pre"].setText(f"{mean([x.pre_ms for x in chans]):.1f} ms")
         self.vals["post"].setText(f"{mean([x.dec_ms for x in chans]):.1f} ms")
         self.keys["disp"].setText("Display rate (each)" if multi else "Display rate")
@@ -1098,11 +1115,77 @@ class Window(QWidget):
             self.vals["res"].setText(f"{d.frame_wh[0]}\u00d7{d.frame_wh[1]}" if d.frame_wh else "--")
 
 
+def edge_safe_cursor():
+    """An arrow pointer whose hotspot is its tip, the image's top-left pixel. With Qt's themed cursor
+    (hotspot inside the image) on this Weston 15 image, the pointer on the right or bottom edge of the
+    screen made Weston and Qt trade wl_surface enter/leave events for the cursor surface without end
+    (Qt re-commits the cursor on each, ~11000 a second): Weston at 100% CPU and the app frozen. With
+    the hotspot at (0, 0) that does not happen at any edge."""
+    pm = QPixmap(24, 24)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor("black"), 1.2))
+    p.setBrush(QColor("white"))
+    p.drawPolygon(QPolygonF([QPointF(*xy) for xy in
+                             ((0.6, 0.6), (0.6, 17), (4.6, 13.2), (7.6, 20), (10.4, 18.8), (7.6, 12.2), (13, 12.2))]))
+    p.end()
+    return QCursor(pm, 0, 0)
+
+
+def choose_npu(app, ara_ok, neutron_ok):
+    """Start-up dialog: which NPU runs the model. Returns "ara240", "neutron" or None (Quit)."""
+    dlg = QDialog()
+    dlg.setWindowTitle(f"{TITLE}: choose the NPU")
+    dlg.setStyleSheet(
+        f"QDialog {{ background: #15181a; }}"
+        f"QLabel#t {{ color: white; font-size: 30px; font-weight: 800; }}"
+        f"QLabel#s {{ color: #a9b3b8; font-size: 18px; }}"
+        f"QPushButton {{ background: #2b3236; color: white; font-size: 18px; text-align: left;"
+        f"  border: 2px solid #3a4348; border-radius: 10px; padding: 18px 24px; min-width: 520px; }}"
+        f"QPushButton:hover, QPushButton:focus {{ border-color: {GREEN}; }}"
+        f"QPushButton:pressed {{ background: {DARK_GREEN}; }}"
+        f"QPushButton:disabled {{ color: #5f696e; border-color: #2f363a; }}"
+        f"QPushButton#quit {{ background: #5a1f1c; border-color: #7a2a25; min-width: 0px; text-align: center;"
+        f"  padding: 10px 30px; }}")
+    v = QVBoxLayout(dlg)
+    v.setContentsMargins(40, 32, 40, 28)
+    v.setSpacing(16)
+    v.addWidget(QLabel(TITLE, objectName="t"))
+    v.addWidget(QLabel("Which NPU should run the weed / sugar beet model?", objectName="s"))
+    choice = []
+
+    def option(key, name, text, ok):
+        b = QPushButton(f"{name}\n{text}" if ok else f"{name}\nnot available on this board")
+        b.setEnabled(ok)
+        b.clicked.connect(lambda: (choice.append(key), dlg.accept()))
+        v.addWidget(b)
+        return b
+
+    ara = option("ara240", "NXP Ara240 DNPU (PCIe)", "about 55 inferences/s, about 40 ms frame to aim point", ara_ok)
+    option("neutron", "NXP i.MX95 eIQ Neutron NPU (on chip)",
+           "about 21 inferences/s, about 120 ms frame to aim point", neutron_ok)
+    row = QHBoxLayout()
+    row.addStretch(1)
+    q = QPushButton("Quit", objectName="quit")
+    q.clicked.connect(dlg.reject)
+    row.addWidget(q)
+    v.addLayout(row)
+    (ara if ara_ok else q).setFocus()  # Enter picks the Ara240
+    dlg.exec()
+    return choice[0] if choice else None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("videos", nargs="+")
-    ap.add_argument("--model", required=True)
-    ap.add_argument("--ioparams", required=True)
+    ap.add_argument("--model", required=True, help="Ara240 model (model.dvm), or a Neutron .tflite model")
+    ap.add_argument("--ioparams", help="Ara240 model's ioparams.json (not needed for a Neutron .tflite model)")
+    ap.add_argument("--neutron-model", default=os.path.join(HERE, "neutron576", "model.tflite"),
+                    help="the model for the i.MX95's eIQ Neutron NPU")
+    ap.add_argument("--npu", choices=("ask", "ara240", "neutron"), default="ask",
+                    help="NPU to run the model on; 'ask' (default): a dialog at start-up")
+    ap.add_argument("--neutron", action="store_const", const="neutron", dest="npu", help="same as --npu neutron")
     ap.add_argument("--weed-conf", type=float, default=0.55)
     ap.add_argument("--beet-conf", type=float, default=0.55)
     ap.add_argument("--loop", action="store_true")
@@ -1128,6 +1211,18 @@ def main():
     # shm sub-surfaces, and Weston's G2D renderer on this image segfaults on one of them
     QApplication.setAttribute(Qt.AA_DontCreateNativeWidgetSiblings)
     app = QApplication(sys.argv[:1])
+    app.setOverrideCursor(edge_safe_cursor())  # every window, dialog and drop-down list (see there)
+    neutron_ok = os.path.exists(a.neutron_model) and os.path.exists(weed_demo.NEUTRON_DELEGATE)
+    if a.model.endswith(".tflite"):  # --model given as a Neutron model: no choice to make
+        a.npu, a.neutron_model = "neutron", a.model
+    elif a.npu == "ask":
+        a.npu = choose_npu(app, os.path.exists(a.model), neutron_ok)
+        if a.npu is None:
+            return
+    if a.npu == "neutron":
+        if not neutron_ok:
+            sys.exit(f"Neutron NPU: no model ({a.neutron_model}) or no delegate ({weed_demo.NEUTRON_DELEGATE})")
+        a.model, a.ioparams = a.neutron_model, None
     demo = QtDemo(a, app)
     win = Window(demo)
     for spec in a.video:  # --video K=SOURCE

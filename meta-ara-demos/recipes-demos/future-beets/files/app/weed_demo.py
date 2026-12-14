@@ -47,11 +47,15 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from decode import NAMES, decode, fit_region, qparams_from_ioparams  # noqa: E402
+from decode import NAMES, decode, fit_region, qparams_from_ioparams, tflite_io  # noqa: E402
 import gstfast  # noqa: E402
 import sources  # noqa: E402
 
 HW_METRICS = "/usr/libexec/ara2/scripts/hw_metrics.out"  # what ara2-metrics runs
+# i.MX95 Neutron NPU: an int8 .tflite model compiled with the eIQ Neutron SDK, run by NNStreamer's
+# TFLite filter with NXP's delegate; layers Neutron can't run stay on the A55 (NEUTRON_THREADS)
+NEUTRON_DELEGATE = "/usr/lib/libneutron_delegate.so"
+NEUTRON_THREADS = 2
 
 SLOT = {64: 0, 2: 1, 3: 2}  # channels -> box / cls / kpt
 DISPLAY_MAX_W = 1280  # wider frames are scaled down on the display branch before the overlay
@@ -82,8 +86,15 @@ class Demo:
         self.lazy_pre = False
         self.pending_raw = None  # lazy_pre: newest G2D frame (GstSample) waiting for a free stream
         self.remote_sock = None  # set: inference runs in infer_worker.py, fed through this unixfd socket
+        self.neutron = []  # NeutronStream per stream (Neutron backend), kept across pipelines
+        self.gen = 0  # pipeline generation (wire_npu)
         self.appsrcs, self.nns, self.busy = [], [], []
-        self.qp = qparams_from_ioparams(a.ioparams)
+        # NPU: NXP Ara240 (model.dvm + ioparams.json) or the i.MX95's eIQ Neutron (int8 .tflite)
+        self.backend = "neutron" if a.model.endswith(".tflite") else "ara2"
+        if self.backend == "neutron":
+            self.qp, in_q, in_shape = tflite_io(a.model)
+        else:
+            self.qp = qparams_from_ioparams(a.ioparams)
         self.conf = (a.beet_conf, a.weed_conf)
         self.lock = threading.Lock()
         self.dets = []
@@ -130,12 +141,17 @@ class Demo:
         self.scales = {}
         if a.scales and os.path.exists(a.scales):
             self.scales = {k: v for k, v in json.load(open(a.scales)).items() if not k.startswith("_")}
-        # input quantisation from ioparams.json: q = trunc(x/255/inputQn) + inputOffset, as a LUT
-        inp = json.load(open(a.ioparams))["inputs"]["input_list"][0]
+        # input quantisation as a LUT: Ara240 from ioparams.json, q = trunc(x/255/inputQn) + inputOffset;
+        # Neutron from the model, q = round(x/255/scale) + zero_point
         x = np.arange(256, dtype=np.float64) / 255.0
-        lut = np.clip(np.round(x / inp["inputQn"]) + inp["inputOffset"], -128, 127).astype(np.int8)
-        self.lut = lut.view(np.uint8)
-        size = inp["size"]
+        if self.backend == "neutron":
+            lut = np.round(x / in_q[0]) + in_q[1]
+            size = in_shape
+        else:
+            inp = json.load(open(a.ioparams))["inputs"]["input_list"][0]
+            lut = np.round(x / inp["inputQn"]) + inp["inputOffset"]
+            size = inp["size"]
+        self.lut = np.clip(lut, -128, 127).astype(np.int8).view(np.uint8)
         # model input: [1, 3, H, W] (planar, the host splits RGB) or [1, H, W, 3] (interleaved: the
         # model's first layer transposes on the NPU, so the host only quantises the G2D's RGB rows)
         self.hwc = size[-1] == 3 and size[1] != 3
@@ -167,12 +183,18 @@ class Demo:
         return f"videocrop left={x0} top={y0} right={W - x0 - cw} bottom={H - y0 - ch} ! " if self.cropped else ""
 
     def npu_desc(self):
-        """appsrc -> tensor_filter(ara2) -> appsink chains, one per stream."""
+        """appsrc -> tensor_filter(ara2) -> appsink chains, one per stream. None for Neutron: there
+        each stream is a TFLite interpreter on a thread of its own (NeutronStream), because NNStreamer's
+        TFLite filter takes one delegate, and without XNNPACK the layers left on the CPU (attention
+        softmax, matrix products) took 115 ms a frame instead of ~70."""
+        if self.backend == "neutron":
+            return ""
+        nn = f"framework=ara2 model={self.a.model}"
         dims = f"3:{self.in_w}:{self.in_h}:1" if self.hwc else f"{self.in_w}:{self.in_h}:3:1"  # innermost first
         tensor_caps = f"other/tensors,num_tensors=1,format=static,dimensions={dims},types=int8,framerate=0/1"
         return "".join(
             f'appsrc name=src{i} is-live=true format=time caps="{tensor_caps}" ! '
-            f"tensor_filter name=nn{i} framework=ara2 model={self.a.model} latency=1 ! "
+            f"tensor_filter name=nn{i} {nn} latency=1 ! "
             f"queue max-size-buffers=1 leaky=downstream ! "  # decode in its own thread; keep only the newest
             f"appsink name=inf{i} emit-signals=true sync=false async=false max-buffers=1 drop=true "
             for i in range(self.streams)
@@ -181,14 +203,22 @@ class Demo:
     def wire_npu(self, p):
         """Hook up the chains of npu_desc() in pipeline p and reset the frame bookkeeping."""
         n = self.streams
-        self.appsrcs = [p.get_by_name(f"src{i}") for i in range(n)]
-        self.nns = [p.get_by_name(f"nn{i}") for i in range(n)]
+        self.gen += 1  # results of an earlier pipeline (Neutron threads) are dropped
+        if self.backend == "neutron":
+            self.appsrcs, self.nns = [], []
+            while len(self.neutron) < n:  # interpreters load the model once and stay
+                self.neutron.append(NeutronStream(self, len(self.neutron)))
+        else:
+            self.appsrcs = [p.get_by_name(f"src{i}") for i in range(n)]
+            self.nns = [p.get_by_name(f"nn{i}") for i in range(n)]
         self.busy = [False] * n  # stream i has a frame queued or in the NPU
         self.pending = None  # newest preprocessed frame waiting for a free stream
         self.pending_raw = None
         self.seq = 0
         self.last_seq = -1
         self.newest_done = -1  # newest frame number the NPU has finished (on_invoke_done)
+        if self.backend == "neutron":
+            return
         for i, nn in enumerate(self.nns):  # free the stream the moment its invoke returns
             nn.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_invoke_done, i)
         for i in range(n):
@@ -493,7 +523,7 @@ class Demo:
         fps = (len(t) - 1) / (t[-1] - t[0]) if len(t) > 2 else 0
         dfps = self.display_fps()
         disp = "off (headless)" if self.headless else "--" if dfps is None else f"{dfps:.0f} fps"
-        print(f"  {self.name}: zoom {self.zoom or 'fit'}, streams {'worker process' if self.remote_sock else self.streams}, inference {fps:.1f} FPS, {self.inf_ms:.1f} ms/frame, NPU {self.npu_util}%, pre {self.pre_ms:.1f} ms, post {self.dec_ms:.1f} ms, stale skipped {self.skipped}, display {disp}, last frame {self.counts()}", flush=True)
+        print(f"  {self.name}: zoom {self.zoom or 'fit'}, streams {'worker process' if self.remote_sock else self.streams}, inference {fps:.1f} FPS, {self.inf_ms:.1f} ms/frame,{'' if self.npu_util is None else f' NPU {self.npu_util}%,'} pre {self.pre_ms:.1f} ms, post {self.dec_ms:.1f} ms, stale skipped {self.skipped}, display {disp}, last frame {self.counts()}", flush=True)
         if self.lag:
             L = self.lag
             m = L["mean"]
@@ -579,14 +609,21 @@ class Demo:
         self.stamps[self.seq] = st
         self.stamps.pop(self.seq - 64, None)  # forget frames whose result never came
         self.busy[i] = True
-        # PTS = frame number, to drop out-of-order results; wraps the ring frame without copying
-        gstfast.Ring.push(self.appsrcs[i], frame, self.seq * Gst.MSECOND)
+        if self.backend == "neutron":
+            self.neutron[i].push(frame, self.seq, self.gen)
+        else:
+            # PTS = frame number, to drop out-of-order results; wraps the ring frame without copying
+            gstfast.Ring.push(self.appsrcs[i], frame, self.seq * Gst.MSECOND)
         self.seq += 1
 
     def on_invoke_done(self, pad, info, i):
+        self.invoke_done(i, info.get_buffer().pts // Gst.MSECOND)
+        return Gst.PadProbeReturn.OK
+
+    def invoke_done(self, i, seq):
+        """Stream i's NPU call for frame seq has returned: free it, or give it the waiting frame."""
         t = self.now_rt()
         with self.lock:
-            seq = info.get_buffer().pts // Gst.MSECOND
             self.newest_done = max(self.newest_done, seq)
             st = self.stamps.get(seq)
             if st is not None:
@@ -608,7 +645,6 @@ class Demo:
                 raise
             with self.lock:
                 self._push(i, item)
-        return Gst.PadProbeReturn.OK
 
     # ---------------- inference results ----------------
     def on_tensor(self, sink):
@@ -619,6 +655,24 @@ class Demo:
             self.slots = [3 * SLOT[sh[1]] + self.level[sh[2]] for sh in self.shapes]
         buf = s.get_buffer()
         seq = buf.pts // Gst.MSECOND
+
+        def outputs():
+            outs = [None] * 9
+            with gstfast.mapped_memories(buf) as mems:  # NPU outputs in place, no copies
+                for i, m in enumerate(mems):
+                    outs[self.slots[i]] = m.reshape(self.shapes[i])
+                return decode(outs, conf=self.conf, qparams=self.qp)
+
+        self.lat_n += 1
+        if self.lat_n % 10 == 1:  # avg invoke time, us (tensor_filter keeps the last 10)
+            lat = [v for v in (nn.get_property("latency") for nn in self.nns) if v > 0]
+            if lat:
+                self.inf_ms = sum(lat) / len(lat) / 1000.0
+        self.result(seq, outputs)
+        return Gst.FlowReturn.OK
+
+    def result(self, seq, decode_outputs):
+        """NPU result for frame seq: decode_outputs() decodes it (unless it is stale)."""
         # Skip a result when at least one newer result per stream has already left the NPU: on
         # busy scenes (more candidates, more Python, more GIL waiting) decoding every result
         # can fall behind, and results then queued for up to ~70 ms before their aim points
@@ -631,19 +685,10 @@ class Demo:
                 self.inf_times = (self.inf_times + [time.perf_counter()])[-60:]
                 self.total_inf += 1
         if stale:
-            return Gst.FlowReturn.OK
+            return
         t0 = time.perf_counter()
-        outs = [None] * 9
-        with gstfast.mapped_memories(buf) as mems:  # NPU outputs in place, no copies
-            for i, m in enumerate(mems):
-                outs[self.slots[i]] = m.reshape(self.shapes[i])
-            dets = decode(outs, conf=self.conf, qparams=self.qp)
+        dets = decode_outputs()
         self.dec_ms = 0.9 * self.dec_ms + 0.1 * (time.perf_counter() - t0) * 1000
-        self.lat_n += 1
-        if self.lat_n % 10 == 1:  # avg invoke time, us (tensor_filter keeps the last 10)
-            lat = [v for v in (nn.get_property("latency") for nn in self.nns) if v > 0]
-            if lat:
-                self.inf_ms = sum(lat) / len(lat) / 1000.0
         now = time.perf_counter()
         t_aim = self.now_rt()
         with self.lock:
@@ -660,7 +705,6 @@ class Demo:
         else:
             self.ov_event.set()  # HUD / crop outline: pycairo on the overlay thread (overlay_loop)
         self.total_inf += 1
-        return Gst.FlowReturn.OK
 
     # ---------------- overlay ----------------
     @staticmethod
@@ -827,7 +871,7 @@ class Demo:
         temp = "" if self.npu_temp is None else f"  {self.npu_temp:.0f}\u00b0C"
         zoom = "fit" if self.zoom is None else f"{self.zoom:g}x"
         lines = (
-            f"Ara240 {fps:4.1f} FPS  infer {self.inf_ms:4.1f} ms  NPU {util}{temp}  |  pre {self.pre_ms:3.1f} ms  post {self.dec_ms:3.1f} ms",
+            f"{'Neutron' if self.backend == 'neutron' else 'Ara240'} {fps:4.1f} FPS  infer {self.inf_ms:4.1f} ms  NPU {util}{temp}  |  pre {self.pre_ms:3.1f} ms  post {self.dec_ms:3.1f} ms",
             f"weeds {nw}  beets {nb}  |  zoom {zoom}  |  {self.name}",
         )
         fs = max(12, W / 60)
@@ -913,7 +957,7 @@ class Demo:
 
     # ---------------- NPU utilisation / temperature (ara2-metrics option 6) ----------------
     def start_metrics(self):
-        if not os.path.exists(HW_METRICS):
+        if self.backend != "ara2" or not os.path.exists(HW_METRICS):
             return
         import pty
 
@@ -981,11 +1025,57 @@ class Demo:
         print(f"total inferences: {self.total_inf}", flush=True)
 
 
+class NeutronStream:
+    """One stream on the i.MX95's eIQ Neutron NPU: a TFLite interpreter with NXP's Neutron delegate
+    (the layers Neutron can't run go to XNNPACK on the A55) and a thread that runs it. invoke()
+    releases the interpreter lock, so decoding and drawing go on meanwhile. Results go through the
+    same Demo.invoke_done / Demo.result steps as the Ara240's tensor_filter results."""
+
+    def __init__(self, demo, i):
+        try:
+            from tflite_runtime.interpreter import Interpreter, load_delegate
+        except ImportError:
+            from ai_edge_litert.interpreter import Interpreter, load_delegate
+        self.demo, self.i = demo, i
+        self.it = Interpreter(model_path=demo.a.model, experimental_delegates=[load_delegate(NEUTRON_DELEGATE)],
+                              num_threads=NEUTRON_THREADS)
+        self.it.allocate_tensors()
+        self.inp = self.it.get_input_details()[0]["index"]
+        idx = {o["name"]: o["index"] for o in self.it.get_output_details()}
+        self.outs = [idx[f"{b}{k}"] for b in ("box", "cls", "kpt") for k in range(3)]  # decode() order
+        self.job = None
+        self.cv = threading.Condition()
+        threading.Thread(target=self.run, daemon=True, name=f"neutron{i}").start()
+
+    def push(self, frame, seq, gen):
+        """Run frame (a ring frame, uint8 view of the int8 input) as frame number seq."""
+        with self.cv:
+            self.job = (frame, seq, gen)
+            self.cv.notify()
+
+    def run(self):
+        d = self.demo
+        while True:
+            with self.cv:
+                while self.job is None:
+                    self.cv.wait()
+                (frame, seq, gen), self.job = self.job, None
+            self.it.set_tensor(self.inp, frame.view(np.int8)[None])  # copies: the ring frame is free again
+            t0 = time.perf_counter()
+            self.it.invoke()
+            d.inf_ms = 0.9 * d.inf_ms + 0.1 * (time.perf_counter() - t0) * 1000
+            if gen != d.gen:  # the pipeline was rebuilt meanwhile (next clip, headless...)
+                continue
+            outs = [self.it.get_tensor(k) for k in self.outs]  # copies, before the next frame runs
+            d.invoke_done(self.i, seq)  # may hand this stream the next frame at once
+            d.result(seq, lambda: decode(outs, conf=d.conf, qparams=d.qp))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("videos", nargs="+")
     ap.add_argument("--model", required=True)
-    ap.add_argument("--ioparams", required=True)
+    ap.add_argument("--ioparams", help="Ara240 model's ioparams.json (not needed for a Neutron .tflite model)")
     ap.add_argument("--weed-conf", type=float, default=0.55)
     ap.add_argument("--beet-conf", type=float, default=0.55)
     ap.add_argument("--loop", action="store_true")

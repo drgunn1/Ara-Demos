@@ -1,16 +1,19 @@
-SUMMARY = "Future Beets the Weeds: sugar beet / weed laser-aiming demo on i.MX95 + Kinara Ara240"
+SUMMARY = "Future Beets the Weeds: sugar beet / weed laser-aiming demo on i.MX95 + NXP Ara240"
 DESCRIPTION = "Qt (PySide6) demo: YOLO11s-pose (1024x576 int8, interleaved-RGB input, compiled with the Ara SDK r3.0) finds \
 sugar beets and weeds and gives a laser aim point on each weed. Video comes from files or live \
 cameras (USB UVC via V4L2, MIPI such as the OS08A20 via libcamera + the i.MX95 ISP); decode on the \
 VPU, scaling on the G2D, inference on the Ara240 through NNStreamer, display through waylandsink \
-embedded in the Qt window."
+embedded in the Qt window. With future-beets-neutron-model, --neutron runs it on the i.MX95's eIQ \
+Neutron NPU instead."
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
+# PR is raised by scripts/publish-feed.py when the contents change
+PR = "r1"
 
 # The application (see LICENSE.txt). The model and the video clips are their own recipes
 # (future-beets-model, future-beets-videos), so a code update doesn't download them again.
 LICENSE = "Proprietary"
-LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=b464a800dff6eef8e582d3be6e604f4d"
+LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=3838a448c04c49085785e675df672e14"
 
 SRC_URI = " \
     file://app \
@@ -101,4 +104,5 @@ RDEPENDS:${PN} = " \
     imx-nxp-ara2 \
     v4l-utils \
 "
-RRECOMMENDS:${PN} = "future-beets-videos"
+# future-beets-neutron-model: the same demo on the i.MX95's own NPU (future-beets --neutron)
+RRECOMMENDS:${PN} = "future-beets-videos future-beets-neutron-model"

@@ -42,7 +42,9 @@ class Worker(weed_demo.Demo):
         self.sent = -1
         shape = (self.in_h, self.in_w, 3) if self.hwc else (3, self.in_h, self.in_w)
         self.ring = gstfast.Ring(self.streams + 3, shape, fill=self.lut[114])
-        p = Gst.parse_launch(self.npu_desc())
+        # Ara240: the tensor_filter chains; Neutron: interpreter threads, and this idle pipeline only
+        # gives the clock for the timing stamps
+        p = Gst.parse_launch(self.npu_desc() or "appsrc name=clock is-live=true ! fakesink")
         self.wire_npu(p)
         p.set_state(Gst.State.PLAYING)
         self.pipe = p  # clock for the timing stamps (now_rt)
@@ -91,14 +93,13 @@ class Worker(weed_demo.Demo):
             GLib.timeout_add(300, lambda: key == self.src_key and self.source(*key))
 
     # ---- results ----
-    def on_tensor(self, sink):
-        ret = super().on_tensor(sink)
+    def result(self, seq, decode_outputs):  # every NPU result (Ara240 or Neutron) comes through here
+        super().result(seq, decode_outputs)
         with self.lock:
             if self.last_seq == self.sent:
-                return ret
+                return
             self.sent, dets = self.last_seq, list(self.dets)
         self.emit("R", [[round(v, 1) if i != 4 else round(v, 3) for i, v in enumerate(d[:8])] for d in dets])
-        return ret
 
     def build_overlay(self):  # no display here: the app draws the boxes
         pass
@@ -117,7 +118,7 @@ class Worker(weed_demo.Demo):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--ioparams", required=True)
+    ap.add_argument("--ioparams", help="Ara240 model's ioparams.json (not needed for a Neutron .tflite model)")
     ap.add_argument("--weed-conf", type=float, default=0.55)
     ap.add_argument("--beet-conf", type=float, default=0.55)
     ap.add_argument("--scales", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "video_scales.json"))

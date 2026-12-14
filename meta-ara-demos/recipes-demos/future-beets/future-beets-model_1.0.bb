@@ -1,4 +1,4 @@
-SUMMARY = "Future Beets the Weeds: YOLO11s-pose model compiled for the Kinara Ara240"
+SUMMARY = "Future Beets the Weeds: YOLO11s-pose model compiled for the NXP Ara240"
 DESCRIPTION = "YOLO11s-pose (1024x576 int8, interleaved-RGB input, compiled with the Ara SDK r3.0) \
 and its quantisation parameters, for the future-beets demo."
 HOMEPAGE = "https://www.futureelectronics.com"

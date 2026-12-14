@@ -1,4 +1,4 @@
-Future Beets the Weeds - i.MX95 + Kinara Ara240 weed detection demo
+Future Beets the Weeds - i.MX95 + NXP Ara240 weed detection demo
 ====================================================================
 
 This package has three parts with different licences.
@@ -13,7 +13,7 @@ This package has three parts with different licences.
 
 2. Model (package future-beets-model)
    ara576hwc/: YOLO11s-pose weights fine-tuned for 1024x576 input and compiled
-   for the Kinara Ara240 with the Ara SDK r3.0 (interleaved RGB input).
+   for the NXP Ara240 with the Ara SDK r3.0 (interleaved RGB input).
    - Trained with Ultralytics YOLO11, which is licensed under AGPL-3.0
      (https://github.com/ultralytics/ultralytics). Models trained with it are
      covered by AGPL-3.0 unless an Ultralytics Enterprise licence applies.

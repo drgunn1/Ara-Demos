@@ -1,4 +1,4 @@
-SUMMARY = "Future/NXP Agentic AI Network Monitoring System: BACnet security demo on i.MX95 + Kinara Ara240"
+SUMMARY = "Future/NXP Agentic AI Network Monitoring System: BACnet security demo on i.MX95 + NXP Ara240"
 DESCRIPTION = "Finds anomalies in BACnet network captures (Wireshark pcap/pcapng files, or live \
 captures with dumpcap), stores them in SQLite and serves a web dashboard (port 8080) with an AI \
 agent. The agent (Google ADK) runs Qwen2.5-7B-Instruct on the Ara240 through the eIQ AAF \
