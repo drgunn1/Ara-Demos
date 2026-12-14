@@ -203,6 +203,16 @@ picks the wrong tool or writes a tool call as text. So:
 * Tool calls written as text (`<tool_call>`, bare JSON, `run_demo("...")`), invented images and
   invented next turns are removed from what is shown; runaway output is stopped.
 
+Measured on the FRDM-IMX95-PRO: the connector loads the model in about 50 s; the model reads a prompt at
+about 100 tokens/s and writes about 4 tokens/s, so the model's reply after a tool is kept to one sentence
+(60 tokens, `AGENT_COMMENT_TOKENS`) and answers take about 5 to 10 s (the card with the facts shows at
+once). Future Beets and the network monitoring demo both run while the agent has the model loaded; the
+answers are then a little slower. While the connector generates it answers nothing else, so the agent
+treats a status request that times out as "busy", not as the model being down.
+
+A demo installed by hand rather than from its package (such as a git checkout of the NMS app) is found
+through `installed_paths` in its manifest; its version is then shown as `git <commit>`.
+
 GUI demos are started in a transient unit `demo-agent-<id>.service` (so the agent can pass options
 and stop them), web/service demos with their own service. A GUI demo opens over the agent's window;
 closing it (Esc / Q) brings the agent back.

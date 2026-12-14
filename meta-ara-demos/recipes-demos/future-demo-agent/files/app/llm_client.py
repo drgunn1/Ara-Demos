@@ -11,6 +11,7 @@ library is used, so the agent needs no extra packages on the board.
 import http.client
 import json
 import os
+import socket
 import time
 import urllib.parse
 
@@ -64,10 +65,14 @@ class Connector:
         finally:
             conn.close()
 
-    def model_state(self):
-        """Where the model is in the connector: ready, loading, absent (not loaded) or down."""
+    def model_state(self, timeout=5):
+        """Where the model is in the connector: ready, loading, absent (not loaded), down (nothing
+        listening) or busy (no answer in time: the connector answers nothing else while it
+        generates, for this agent or another demo sharing the model)."""
         try:
-            status, text = self._request("GET", "/v1/models/" + urllib.parse.quote(self.model))
+            status, text = self._request("GET", "/v1/models/" + urllib.parse.quote(self.model), timeout=timeout)
+        except (TimeoutError, socket.timeout):
+            return "busy"
         except (OSError, http.client.HTTPException):
             return "down"
         if status == 200:

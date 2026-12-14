@@ -22,6 +22,8 @@ Manifest fields (all but id and title optional):
   stop_also        more units to stop with the demo
   process_match    pgrep -f pattern of the demo's process (when started from a shell)
   url              web demos: e.g. "http://{ip}:8080" ({ip} = this board's address)
+  installed_paths  files that show the demo is installed without its package (e.g. a git checkout);
+                   its version is then "git <commit>" if the folder is a git checkout, else "local"
   requires_files   [{"path", "hint"}]: files that must be there before it can start
   conflicts        ids of demos to stop before this one starts
   hidden           true: not offered as a demo (the agent itself), still checked for updates
@@ -160,6 +162,34 @@ class Registry:
                 vers[parts[0]] = parts[2]
         return vers
 
+    def version(self, m, vers=None):
+        """The demo's installed version: its package's, or for a demo installed by hand (files in
+        installed_paths, no package) "git <commit>" / "local"; None if it isn't installed."""
+        vers = self.installed_versions([m["main_package"]]) if vers is None else vers
+        if m["main_package"] in vers:
+            return vers[m["main_package"]]
+        for p in m.get("installed_paths", []):
+            if os.path.exists(p):
+                return self._git_version(p) or "local"
+        return None
+
+    @staticmethod
+    def _git_version(path):
+        d = path if os.path.isdir(path) else os.path.dirname(path)
+        while d and d != "/":
+            head = os.path.join(d, ".git", "HEAD")
+            if os.path.isfile(head):
+                try:
+                    ref = open(head).read().strip()
+                    if ref.startswith("ref: "):
+                        with open(os.path.join(d, ".git", ref[5:])) as f:
+                            ref = f.read().strip()
+                    return f"git {ref[:7]}"
+                except OSError:
+                    return "git"
+            d = os.path.dirname(d)
+        return None
+
     def _units(self, m):
         units = []
         if m["kind"] == "gui":
@@ -199,7 +229,7 @@ class Registry:
         vers = self.installed_versions([m["main_package"] for m in demos])
         out = []
         for m in demos:
-            v = vers.get(m["main_package"])
+            v = self.version(m, vers)
             out.append({"id": m["id"], "title": m["title"], "summary": m.get("summary", ""),
                         "kind": m["kind"], "installed": v,
                         "state": self.run_state(m) if v else "not installed",
@@ -233,7 +263,7 @@ class Registry:
         if not m or m.get("hidden"):
             return {"ok": False, "state": "unknown", "message": f"There is no demo called '{demo_id}'."}
         title = m["title"]
-        if not self.installed_versions([m["main_package"]]):
+        if not self.version(m):
             return {"ok": False, "state": "not installed",
                     "message": f"{title} is not installed on this board "
                                f"(package {m['main_package']}).", "id": m["id"]}
@@ -333,8 +363,7 @@ class Registry:
         "installed": {demo title: version}, "not_installed": [demo titles in the feed]}"""
         all_pkgs = [p for m in self.demos.values() for p in m["packages"]]
         vers = self.installed_versions(all_pkgs)
-        installed = {m["title"]: vers[m["main_package"]] for m in self.demos.values()
-                     if m["main_package"] in vers}
+        installed = {m["title"]: v for m in self.demos.values() if (v := self.version(m, vers))}
         if not self.updater:
             return {"updates": [], "installed": installed, "not_installed": [], "news": None,
                     "error": "the ara-demos-update package is not installed, so there is no update feed"}
@@ -349,7 +378,7 @@ class Registry:
             try:
                 in_feed = feed()
                 not_installed = [m["title"] for m in self.visible()
-                                 if m["main_package"] in in_feed and m["main_package"] not in vers]
+                                 if m["main_package"] in in_feed and not self.version(m, vers)]
             except Exception:  # noqa: BLE001 - only extra information
                 pass
         news = None

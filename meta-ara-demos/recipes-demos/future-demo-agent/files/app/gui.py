@@ -428,7 +428,7 @@ class AgentWindow(QWidget):
                 self.refresh_states()
         elif kind == "done":
             turn.set_hint("")
-            if not turn.raw.strip() and data:
+            if data:   # the final reply (cleaned, a cut-off sentence trimmed)
                 turn.set_text(data)
             self.set_busy(False)
         self._scroll_down()
@@ -472,7 +472,7 @@ class AgentWindow(QWidget):
             else:
                 v.addWidget(_label("✓ All demos are up to date", "cardtitle"))
             if c.get("installed"):
-                v.addWidget(_label("Installed: " + ", ".join(f"{t} {ver}" for t, ver in c["installed"].items()),
+                v.addWidget(_label("Installed:\n" + "\n".join(f"  • {t}  {ver}" for t, ver in c["installed"].items()),
                                    "small"))
             if c.get("not_installed"):
                 v.addWidget(_label("In the feed but not installed: " + ", ".join(c["not_installed"]), "small"))
@@ -596,12 +596,19 @@ class AgentWindow(QWidget):
                 fetching = subprocess.run(["systemctl", "is-active", "--quiet", FETCH_UNIT]).returncode == 0 \
                     if os.path.isdir("/run/systemd/system") else False
                 state = "downloading" if fetching else "missing"
+            elif self.busy and self.llm_state == "ready":
+                state = "ready"     # we are using it right now; a status request would only wait
             else:
                 state = self.conn.model_state()
+                if state == "busy":  # generating for someone else: keep what we knew
+                    state = self.llm_state if self.llm_state in ("ready", "loading", "absent") else "ready"
                 if state == "absent" and time.monotonic() - asked > 30:
                     asked = time.monotonic()
                     self.conn.request_load()
-            self.bridge.llm.emit(state, self.conn.last_rate)
+            try:
+                self.bridge.llm.emit(state, self.conn.last_rate)
+            except RuntimeError:   # the window is gone (the app is quitting)
+                return
             time.sleep(2 if state != "ready" else 5)
 
     def _on_llm(self, state, rate):

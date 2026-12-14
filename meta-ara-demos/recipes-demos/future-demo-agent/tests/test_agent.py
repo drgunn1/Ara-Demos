@@ -66,6 +66,7 @@ class TestRouter(unittest.TestCase):
             "tell me about the bacnet demo": ("demo_info", {"demo": "future-agentic-nms"}),
             "what does future beets do?": ("demo_info", {"demo": "future-beets"}),
             "Can you run a specific demo?": ("list_demos", {}),
+            "Is the network monitor running?": ("demo_info", {"demo": "future-agentic-nms"}),
             "show me the updates": ("check_updates", {}),
         }
         for q, want in cases.items():
@@ -155,6 +156,26 @@ class TestRegistry(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertRegex(r["url"], r"^http://.+:8080$")
 
+    def test_installed_without_package(self):
+        import tempfile, shutil as sh
+        tmp = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(tmp, "app", ".git", "refs", "heads"))
+            os.makedirs(os.path.join(tmp, "app", "web"))
+            open(os.path.join(tmp, "app", ".git", "HEAD"), "w").write("ref: refs/heads/main\n")
+            open(os.path.join(tmp, "app", ".git", "refs", "heads", "main"), "w").write("41b76e1abcdef\n")
+            open(os.path.join(tmp, "app", "web", "backend.py"), "w").write("")
+            man = json.load(open(os.path.join(DEMOS_D, "future-agentic-nms.json")))
+            man["installed_paths"] = [os.path.join(tmp, "app", "web", "backend.py")]
+            man.pop("requires_files")
+            os.makedirs(os.path.join(tmp, "d"))
+            json.dump(man, open(os.path.join(tmp, "d", "nms.json"), "w"))
+            reg = Registry(dirs=[os.path.join(tmp, "d")], runner=FakeSystem(installed={}), updater_module=FakeUpdater())
+            self.assertEqual(reg.states()[0]["installed"], "git 41b76e1")
+            self.assertTrue(reg.start("future-agentic-nms")["ok"])
+        finally:
+            sh.rmtree(tmp)
+
     def test_not_installed(self):
         reg = Registry(dirs=[DEMOS_D], runner=FakeSystem(installed={}), updater_module=FakeUpdater())
         r = reg.start("future-beets")
@@ -242,6 +263,18 @@ class TestAgent(unittest.TestCase):
         size = len(json.dumps(req["messages"])) + len(json.dumps(req.get("tools", [])))
         self.assertLess(size / agent_mod.CHARS_PER_TOKEN, 2047 - agent_mod.REPLY_TOKENS)
         self.assertEqual(req["messages"][-1]["content"], "hello there")
+
+    def test_busy_connector_is_not_down(self):
+        import socket
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)                       # accepts, never answers: like a connector generating
+        try:
+            busy = Connector(f"http://127.0.0.1:{srv.getsockname()[1]}")
+            self.assertEqual(busy.model_state(timeout=0.5), "busy")
+        finally:
+            srv.close()
+        self.assertEqual(Connector("http://127.0.0.1:9").model_state(), "down")
 
     def test_connector_load(self):
         self.fake.state = "absent"

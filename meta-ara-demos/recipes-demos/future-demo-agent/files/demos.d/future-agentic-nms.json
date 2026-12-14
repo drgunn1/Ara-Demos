@@ -33,6 +33,9 @@
   ],
   "url": "http://{ip}:8080",
   "process_match": "[w]eb/backend.py",
+  "installed_paths": [
+    "/usr/share/dm-agentic-ai-network-management/web/backend.py"
+  ],
   "requires_files": [
     {
       "path": "/usr/share/llm/Qwen2.5-7B-Instruct/model.dvm",

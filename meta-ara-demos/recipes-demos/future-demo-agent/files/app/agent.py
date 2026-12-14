@@ -29,6 +29,9 @@ MAX_TOOL_ROUNDS = 3
 MAX_TURN_CHARS = 2500        # a reply longer than this has run away
 CHARS_PER_TOKEN = 3.2        # rough, for keeping prompts under the connector's limit
 REPLY_TOKENS = 300
+# The 7B model generates about 4 tokens/s on the Ara240 (prompt: about 100 tokens/s), so a reply
+# about a tool result shown on screen anyway is kept to one short sentence.
+COMMENT_TOKENS = int(os.environ.get("AGENT_COMMENT_TOKENS", "60"))
 UPDATE_CHECK_MAX_AGE = 600   # s: install_updates reuses a check this recent
 
 
@@ -89,7 +92,8 @@ class Tools:
         lines, md = [], []
         for d in st:
             ver = d["installed"] or "not installed"
-            lines.append(f"{d['id']} | {d['title']} | {ver} | {d['state']}"
+            lines.append(f"{d['id']} | {d['title']} | {ver} | "
+                         f"{'RUNNING' if d['state'] in ('running', 'starting') else d['state']}"
                          + (f" | options: {', '.join(d['options'])}" if d["options"] and d["installed"] else ""))
             md.append(f"- **{d['title']}** ({ver}, {d['state']}): {d['summary']}")
         n = sum(1 for d in st if d["installed"])
@@ -115,8 +119,9 @@ class Tools:
         details = m.get("details") or m.get("summary", "")
         card = {"type": "info", "id": m["id"], "title": m["title"], "details": details, "how": how + opts,
                 "installed": st.get("installed"), "state": st.get("state")}
-        llm = (f"{m['title']} ({st.get('installed') or 'not installed'}, {st.get('state', '?')}): "
-               f"{details} {how}{opts}")
+        running = {"running": "it IS running now", "starting": "it is starting now"}.get(
+            st.get("state"), "it is NOT running now")
+        llm = (f"{m['title']}. Installed: {st.get('installed') or 'no'}; {running}. {details} {how}{opts}")
         return ToolResult("demo_info", {"demo": m["id"]}, llm, card, m.get("summary", m["title"]),
                           f"**{m['title']}**: {details}\n\n{how}{opts}")
 
@@ -184,6 +189,7 @@ _UPDATE_CHECK = re.compile(r"up[\s-]?to[\s-]?date|\bupdates?\b|\bupgrad|\blatest
 _STOP = re.compile(r"\b(stop|close|quit|exit|end|kill|shut|turn off)\b")
 _RUN = re.compile(r"\b(run|start|launch|open|play|show|try|fire up|demo it|turn on)\b")
 _ASK_ABOUT = re.compile(r"\b(what|tell|describe|explain|how|about|info|which|why|does|difference)\b")
+_STATUS = re.compile(r"\b(running|active|on|up|started|status|state|working|installed)\b")
 _LIST = re.compile(r"\b(demos?|available|installed|list|options|what can (you|i) (do|run|show|try))\b")
 
 
@@ -209,7 +215,7 @@ def route(text, reg):
             if "option" in args:
                 break
         return "run_demo", args
-    if demo and _ASK_ABOUT.search(t):
+    if demo and (_ASK_ABOUT.search(t) or _STATUS.search(t)):
         return "demo_info", {"demo": demo["id"]}
     if not demo and _LIST.search(t):
         return "list_demos", {}
@@ -243,6 +249,7 @@ def clean_text(text, partial=False):
     text = _BARE_CALL_RE.sub("", text)
     text = _FUNC_CALL_RE.sub("", text)
     text = _IMAGE_RE.sub("", text)
+    text = re.sub(r"^\s*!+\s*", "", text)               # the connector often opens with "!"
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text if partial else text.strip()
 
@@ -330,6 +337,13 @@ class Agent:
                 "tool results as cards, so don't repeat lists or version numbers: reply in one to three "
                 "short, friendly sentences. Never write URLs no tool gave you, images or code." + facts)
 
+    def comment_prompt(self):
+        """A short system prompt for the reply about a tool result (less to read: faster)."""
+        return ("You are the Future Electronics demo assistant, running as Qwen2.5-7B on a Kinara Ara240 "
+                "NPU on an NXP i.MX95 board. The screen already shows the tool result to the user. "
+                "Reply to the user in ONE short, friendly sentence (at most 25 words) about it. "
+                "Do not repeat version numbers or lists. No URLs, images or code.")
+
     def _budget_messages(self, system, extra):
         """System prompt + as much recent history as fits + extra messages."""
         tools_chars = len(json.dumps(self.tools.schemas()))
@@ -412,7 +426,8 @@ class Agent:
                      {"role": "assistant", "content": "", "tool_calls": [call]},
                      {"role": "tool", "tool_call_id": "call_0", "name": r.name, "content": r.llm[:900]}]
             emit("status", "Thinking on the Ara240…")
-            reply = self._model_turn(self._budget_messages(self.system_prompt(), extra), None, emit)[0]
+            reply = self._model_turn(self._budget_messages(self.comment_prompt(), extra), None, emit,
+                                     max_tokens=COMMENT_TOKENS)[0]
             if not reply:
                 emit("text", r.lead)
                 reply = r.lead
@@ -448,7 +463,8 @@ class Agent:
             if all(r.name in ("run_demo", "stop_demo", "install_updates") for r in results[-len(new):]):
                 # an action: one short reply about it, no more tools
                 emit("status", "Thinking on the Ara240…")
-                reply = self._model_turn(messages, None, emit)[0]
+                messages[0] = {"role": "system", "content": self.comment_prompt()}
+                reply = self._model_turn(messages, None, emit, max_tokens=COMMENT_TOKENS)[0]
                 break
         if not reply and results:
             reply = " ".join(r.lead for r in results[-2:])
@@ -458,7 +474,7 @@ class Agent:
             emit("text", reply)
         return reply
 
-    def _model_turn(self, messages, tools, emit):
+    def _model_turn(self, messages, tools, emit, max_tokens=REPLY_TOKENS):
         """One streamed model turn: (clean text, tool calls)."""
         shown = []
 
@@ -467,12 +483,17 @@ class Agent:
             emit("text", t)
 
         f = StreamFilter(out)
-        raw, calls = self.llm.chat(messages, tools=tools, max_tokens=REPLY_TOKENS, on_text=f.feed,
+        raw, calls = self.llm.chat(messages, tools=tools, max_tokens=max_tokens, on_text=f.feed,
                                    should_stop=lambda: self._stop or f.runaway())
         if f.runaway():
             print("[agent] runaway model output stopped", flush=True)
             return "".join(shown).strip(), []
         clean = f.finish()
+        if max_tokens < REPLY_TOKENS and clean and clean[-1] not in ".!?)":
+            # cut off by the token limit: keep the complete sentences (the GUI replaces the text on done)
+            m = re.match(r"(.*[.!?])\s", clean + " ", re.S)
+            if m:
+                clean = m.group(1)
         if tools and not calls:
             calls = text_tool_calls(raw)
         return clean, calls

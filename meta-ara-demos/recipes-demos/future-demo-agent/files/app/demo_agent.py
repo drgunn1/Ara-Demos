@@ -47,12 +47,12 @@ def _print_card(c):
 
 
 def cli(agent, conn, questions=None):
-    state = conn.model_state()
+    state = conn.model_state(timeout=20)
     if state == "absent":
         conn.request_load()
-    if state != "ready":
+    if state not in ("ready", "busy"):
         print(f"[model: {state}; clear requests still work without it]")
-    agent.llm_ready = lambda: conn.model_state() == "ready"
+    agent.llm_ready = lambda: conn.model_state(timeout=20) in ("ready", "busy")
 
     def emit(kind, data):
         if kind == "text":
