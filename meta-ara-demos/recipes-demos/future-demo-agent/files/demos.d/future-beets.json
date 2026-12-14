@@ -3,7 +3,7 @@
   "title": "Future Beets the Weeds",
   "short_title": "Future Beets",
   "summary": "Precision agriculture: YOLO11s-pose on the Ara240 finds sugar beets and weeds in video and gives a laser aim point for every weed.",
-  "details": "A Qt app for laser weeding. A YOLO11s-pose model (int8, 1024x576) runs on the Kinara Ara240 and marks sugar beets (green) and weeds (red, with a yellow laser aim point). The VPU decodes, the G2D scales, the Ara240 infers in about 11 ms, and capture to aim point takes about 45-58 ms with a MIPI camera at 60 fps. Sources: bundled PhenoBench clips, USB webcams or a MIPI OS08A20. It can also run the model on the i.MX95's own eIQ Neutron NPU to compare. Close it with Esc or Q to come back here.",
+  "details": "A Qt app for laser weeding. A YOLO11s-pose model (int8, 1024x576) runs on the NXP Ara240 and marks sugar beets (green) and weeds (red, with a yellow laser aim point). The VPU decodes, the G2D scales, the Ara240 infers in about 11 ms, and capture to aim point takes about 45-58 ms with a MIPI camera at 60 fps. Sources: bundled PhenoBench clips, USB webcams or a MIPI OS08A20. It can also run the model on the i.MX95's own eIQ Neutron NPU to compare. Close it with Esc or Q to come back here.",
   "aliases": [
     "beets",
     "beet",

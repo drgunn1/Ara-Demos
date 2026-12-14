@@ -1,4 +1,4 @@
-SUMMARY = "Future Electronics Ara240 Demo Agent: AI front end for the i.MX95 + Kinara Ara240 demos"
+SUMMARY = "Future Electronics Ara240 Demo Agent: AI front end for the i.MX95 + NXP Ara240 demos"
 DESCRIPTION = "Qt (PySide6) app for the Weston display: an AI agent, Qwen2.5-7B-Instruct running on the \
 Ara240 through the eIQ AAF Connector, that says which demos of this layer are on the board, checks the \
 update feed (ara-demos-update) to see whether they are up to date, and starts and stops them. The demos \
@@ -9,7 +9,7 @@ SECTION = "demos"
 PR = "r0"
 
 LICENSE = "Proprietary"
-LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=04fc7f09d63aef92b24a3f8da913ce3f"
+LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=6f0ed1882082f8ef55c7b8e937abe98e"
 
 SRC_URI = " \
     file://app \

@@ -2,7 +2,7 @@
 # the window comes up at once and shows the model loading (the eIQ AAF Connector loads
 # Qwen2.5-7B onto the Ara240 in 1 to 3 minutes; the agent asks it to if needed).
 [Unit]
-Description=Future Electronics Ara240 Demo Agent (Qwen2.5-7B on the Kinara Ara240)
+Description=Future Electronics Ara240 Demo Agent (Qwen2.5-7B on the NXP Ara240)
 After=weston.service ara2-proxy.service eiq-aaf-connector.service
 Requires=weston.service
 Wants=ara2-proxy.service eiq-aaf-connector.service

@@ -1,5 +1,5 @@
-Future Electronics Ara240 Demo Agent - i.MX95 + Kinara Ara240 demo front end
-=============================================================================
+Future Electronics Ara240 Demo Agent - i.MX95 + NXP Ara240 demo front end
+=========================================================================
 
 Application (package future-demo-agent)
    demo_agent.py, agent.py, gui.py, registry.py, llm_client.py, demos.d/*.json,

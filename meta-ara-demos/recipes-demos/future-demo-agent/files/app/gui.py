@@ -239,7 +239,7 @@ class AgentWindow(QWidget):
         titles = QVBoxLayout()
         titles.setSpacing(2)
         titles.addWidget(_label("Ara240 Demo Agent", "title"))
-        titles.addWidget(_label("Ask about the Kinara Ara240 demos on this NXP i.MX95 board. "
+        titles.addWidget(_label("Ask about the Ara240 demos on this NXP i.MX95 board. "
                                 "The AI runs right here on the Ara240, with no cloud.", "subtitle"))
         lay.addLayout(titles, 1)
         self.pill = _label("", "pill", wrap=False)
@@ -350,7 +350,7 @@ class AgentWindow(QWidget):
 
     def welcome(self):
         t = Turn(False, "Hi! I'm the **Future Electronics** demo assistant. I'm Qwen2.5-7B-Instruct running on "
-                        "the **Kinara Ara240** NPU on this i.MX95 board, with no cloud involved.\n\nAsk me "
+                        "the **NXP Ara240** NPU on this i.MX95 board, with no cloud involved.\n\nAsk me "
                         "*what demos are available*, *are the demos up to date?* or *run Future Beets*. "
                         "You can also use the buttons.")
         self._add(t)

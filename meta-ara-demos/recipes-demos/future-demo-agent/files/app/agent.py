@@ -330,8 +330,8 @@ class Agent:
                           + (f" (options: {', '.join(sorted(m['options']))})" if m["options"] else "")
                           for m in self.reg.visible())
         facts = f"\nLatest tool result: {self.last_facts}" if self.last_facts else ""
-        return ("You are the Future Electronics demo assistant on an NXP i.MX95 FRDM board with a "
-                "Kinara Ara240 NPU. You are Qwen2.5-7B-Instruct running on the Ara240 itself, with no cloud. "
+        return ("You are the Future Electronics demo assistant on an NXP i.MX95 FRDM board with an "
+                "NXP Ara240 NPU. You are Qwen2.5-7B-Instruct running on the Ara240 itself, with no cloud. "
                 "You help people find, update and run the Ara240 demos:\n" + demos + "\n"
                 "Use the tools for facts; never guess versions, states or demo names. The screen shows "
                 "tool results as cards, so don't repeat lists or version numbers: reply in one to three "
@@ -339,7 +339,7 @@ class Agent:
 
     def comment_prompt(self):
         """A short system prompt for the reply about a tool result (less to read: faster)."""
-        return ("You are the Future Electronics demo assistant, running as Qwen2.5-7B on a Kinara Ara240 "
+        return ("You are the Future Electronics demo assistant, running as Qwen2.5-7B on an NXP Ara240 "
                 "NPU on an NXP i.MX95 board. The screen already shows the tool result to the user. "
                 "Reply to the user in ONE short, friendly sentence (at most 25 words) about it. "
                 "Do not repeat version numbers or lists. No URLs, images or code.")
