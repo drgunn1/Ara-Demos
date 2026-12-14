@@ -1,0 +1,23 @@
+# Future Electronics Ara240 Demo Agent on the Weston display. It doesn't wait for the AI model:
+# the window comes up at once and shows the model loading (the eIQ AAF Connector loads
+# Qwen2.5-7B onto the Ara240 in 1 to 3 minutes; the agent asks it to if needed).
+[Unit]
+Description=Future Electronics Ara240 Demo Agent (Qwen2.5-7B on the Kinara Ara240)
+After=weston.service ara2-proxy.service eiq-aaf-connector.service
+Requires=weston.service
+Wants=ara2-proxy.service eiq-aaf-connector.service
+
+[Service]
+Type=simple
+Environment=XDG_RUNTIME_DIR=/run/user/0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=QT_QPA_PLATFORM=wayland
+EnvironmentFile=-/etc/default/future-demo-agent
+# give Weston a moment to create its socket after a cold boot
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/user/0/wayland-0 ] && exit 0; sleep 0.2; done; exit 1'
+ExecStart=/usr/bin/future-demo-agent
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target

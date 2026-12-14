@@ -1,0 +1,43 @@
+{
+  "id": "future-agentic-nms",
+  "title": "Agentic AI Network Monitoring System",
+  "short_title": "the Network Monitor",
+  "summary": "Building-automation security: finds BACnet network anomalies and lets you ask an AI agent (Qwen2.5-7B on the Ara240) about them on a web dashboard.",
+  "details": "NXP's agentic network management demo, extended by Future Electronics. It decodes BACnet traffic (captures or live with dumpcap), detects 50+ anomaly types such as duplicate IPs, password brute-forcing, cleartext passwords and broadcast storms, and shows them on a web dashboard on port 8080. Its AI agent runs Qwen2.5-7B-Instruct on the Ara240 and answers questions through MCP tools. It shares the LLM with this assistant. The first start can take a few minutes.",
+  "aliases": [
+    "bacnet",
+    "network",
+    "networks",
+    "nms",
+    "monitoring",
+    "monitor",
+    "security",
+    "anomaly",
+    "anomalies",
+    "agentic",
+    "building",
+    "building automation",
+    "dashboard",
+    "network monitor",
+    "network monitoring"
+  ],
+  "main_package": "future-agentic-nms",
+  "packages": [
+    "future-agentic-nms",
+    "future-agentic-nms-capture"
+  ],
+  "kind": "web",
+  "service": "bacnet-backend.service",
+  "stop_also": [
+    "bacnet-mcp.service"
+  ],
+  "url": "http://{ip}:8080",
+  "process_match": "[w]eb/backend.py",
+  "requires_files": [
+    {
+      "path": "/usr/share/llm/Qwen2.5-7B-Instruct/model.dvm",
+      "hint": "Download the model once with: bacnet-demo-setup"
+    }
+  ],
+  "order": 20
+}

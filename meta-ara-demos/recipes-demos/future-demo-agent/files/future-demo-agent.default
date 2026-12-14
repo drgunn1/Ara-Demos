@@ -1,0 +1,8 @@
+# Settings for future-demo-agent.service.
+# The eIQ AAF Connector serving the model, and the model's name in it:
+#CONNECTOR_URL=http://127.0.0.1:8000
+#LLM_MODEL=Qwen2.5-7B-Instruct
+# 0: every question goes to the model (no keyword shortcuts for clear requests)
+#AGENT_ROUTER=1
+# 0: no model comment after a shortcut; answers come from the tools only (fastest)
+#AGENT_COMMENT=1

@@ -16,6 +16,7 @@ each demo installs as a package with its own command and systemd service.
 |---|---|---|---|
 | 🌱 | [**Future Beets the Weeds**](#-future-beets-the-weeds) | YOLO11s-pose, int8, 1024×576 | Real-time precision agriculture: finds sugar beets and weeds in video and gives a laser aim point for each weed |
 | 🛡️ | [**Agentic AI Network Monitoring System**](#%EF%B8%8F-futurenxp-agentic-ai-network-monitoring-system) | Qwen2.5-7B-Instruct LLM + MCP tools | Building-automation security: detects BACnet network anomalies and lets you ask an AI agent about them in plain language |
+| 🤖 | [**Ara240 Demo Agent**](#-ara240-demo-agent) | Qwen2.5-7B-Instruct LLM + tool calling | The front end for the demos: ask which demos are on the board, whether they are up to date, and have it run them |
 
 ---
 
@@ -104,6 +105,43 @@ Then open **`http://<board-ip>:8080`**.
 
 ---
 
+## 🤖 Ara240 Demo Agent
+
+The Future Electronics front end for these demos: a full-screen Qt (PySide6) app on the board's
+display with an AI agent, **Qwen2.5-7B-Instruct running on the Ara240** through the eIQ AAF Connector
+(the same model as the network monitoring demo, shared). Ask it, by typing or with the buttons:
+
+- *"What demos are available?"*: the demos on the board, their versions and whether they are running
+- *"Are the demos up to date?"*: checks the signed update feed (`ara-demos-update`); updates install
+  after a tap on **Install now**
+- *"Run Future Beets on the Neutron NPU"*, *"Start the network monitor"*, *"Stop the weeds demo"*,
+  *"What does the BACnet demo do?"*
+
+```mermaid
+flowchart LR
+    UI["Qt window<br/>chat + demo panel"] <--> AG["Agent<br/>router + tools"]
+    AG <--> LLM["Qwen2.5-7B on Ara240<br/>eIQ AAF Connector :8000"]
+    AG --> REG["Demo manifests<br/>demos.d/*.json"]
+    AG --> SYS["systemd / dpkg<br/>start · stop · versions"]
+    AG --> UPD["ara-demos-update<br/>signed apt feed"]
+```
+
+Clear requests are recognised directly and answered from the tools, with a short reply from the model,
+so they work even while the model is still loading. Anything else goes to the model with the tools.
+Each demo is a JSON manifest in `/usr/share/ara-demos/demos.d/`: add one there for a new demo.
+
+**Run it**
+
+```sh
+future-demo-agent                          # full screen on the Weston display
+future-demo-agent --cli                    # text chat in a terminal (e.g. over SSH)
+systemctl enable --now future-demo-agent   # start now and at every boot
+```
+
+📦 Package: `future-demo-agent` → `/opt/ara-demos/future-demo-agent/`
+
+---
+
 ## 🔧 Getting started
 
 ### Hardware
@@ -125,6 +163,7 @@ Add the demos you want to `conf/local.conf`:
 ```
 IMAGE_INSTALL:append = " future-beets"
 IMAGE_INSTALL:append = " future-agentic-nms"
+IMAGE_INSTALL:append = " future-demo-agent"
 ```
 
 Then build your image as usual, or build a single package with `bitbake future-beets`.
@@ -148,11 +187,17 @@ meta-ara-demos/
     │       ├── app/               # Qt app, GStreamer pipelines, launch scripts
     │       ├── model/             # YOLO11s-pose compiled for the Ara240
     │       └── videos/            # PhenoBench-derived demo clips
-    └── future-agentic-nms/        # 🛡️ BACnet agentic monitoring demo
-        ├── future-agentic-nms_1.0.bb
+    ├── future-agentic-nms/        # 🛡️ BACnet agentic monitoring demo
+    │   ├── future-agentic-nms_1.0.bb
+    │   └── files/
+    │       ├── app/               # BACnet parser, MCP server, web dashboard, systemd units
+    │       └── bacnet-demo-setup  # one-time model + Python environment setup
+    └── future-demo-agent/         # 🤖 AI front end for the demos
+        ├── future-demo-agent_1.0.bb
+        ├── tests/                 # off-board tests: fake connector, systemd and feed
         └── files/
-            ├── app/               # BACnet parser, MCP server, web dashboard, systemd units
-            └── bacnet-demo-setup  # one-time model + Python environment setup
+            ├── app/               # Qt window, agent, connector client, demo registry
+            └── demos.d/           # one JSON manifest per demo
 ```
 
 📖 For full details on tuning, timing breakdowns, cameras, services and updating the NMS app sources, see
@@ -167,6 +212,7 @@ meta-ara-demos/
 | Future Beets application | Proprietary ([LICENSE.txt](meta-ara-demos/recipes-demos/future-beets/files/LICENSE.txt)) |
 | Future Beets model | Trained with Ultralytics YOLO11 (**AGPL-3.0**) on PhenoBench (CC BY-SA 4.0). Check the Ultralytics licence before you ship it in a product. |
 | Future Beets videos | CC BY-SA 4.0 (derived from PhenoBench) |
+| Ara240 Demo Agent | Proprietary ([LICENSE.txt](meta-ara-demos/recipes-demos/future-demo-agent/files/LICENSE.txt)). The Qwen2.5-7B-Instruct model it uses is downloaded on the board and has its own licence. |
 | Agentic NMS | BSD-3-Clause, NXP ([LICENSE.txt](meta-ara-demos/recipes-demos/future-agentic-nms/files/app/LICENSE.txt)). Python packages downloaded on the board have their own licences. |
 
 The Future Electronics logo is a trademark of Future Electronics. The NXP logo is a trademark of NXP.

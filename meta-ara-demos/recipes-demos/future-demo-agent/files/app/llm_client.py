@@ -1,0 +1,169 @@
+"""Chat client for the eIQ AAF Connector, which serves Qwen2.5-7B-Instruct from the Ara240.
+
+The connector has an OpenAI-style API (http://127.0.0.1:8000/v1). Only the Python standard
+library is used, so the agent needs no extra packages on the board.
+
+  conn = Connector()
+  conn.model_state()                    # "ready" | "loading" | "absent" | "down"
+  conn.request_load()                   # ask the connector to load the model onto the Ara240
+  text, calls = conn.chat(messages, tools, on_text=print)
+"""
+import http.client
+import json
+import os
+import time
+import urllib.parse
+
+CONNECTOR_URL = os.environ.get("CONNECTOR_URL", "http://127.0.0.1:8000")
+LLM_MODEL = os.environ.get("LLM_MODEL", "Qwen2.5-7B-Instruct")
+LLM_DIR = os.environ.get("LLM_DIR", f"/usr/share/llm/{LLM_MODEL}")
+MODEL_REPO = os.environ.get("MODEL_REPO", f"nxp/{LLM_MODEL}-Ara240")
+# The connector's limit on prompt length for this model, in tokens (its server_config.json entry)
+MAX_PROMPT_TOKENS = int(os.environ.get("LLM_MAX_PROMPT", "2047"))
+
+
+class LLMError(Exception):
+    pass
+
+
+def _find_key(obj, key):
+    """The first value of key anywhere in a JSON object (the connector nests "ready")."""
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            r = _find_key(v, key)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_key(v, key)
+            if r is not None:
+                return r
+    return None
+
+
+class Connector:
+    def __init__(self, base_url=CONNECTOR_URL, model=LLM_MODEL, timeout=120):
+        u = urllib.parse.urlsplit(base_url)
+        self.host = u.hostname or "127.0.0.1"
+        self.port = u.port or 80
+        self.model = model
+        self.timeout = timeout
+        self.last_rate = None   # tokens/s of the last answer (approximate, from streamed chunks)
+
+    # ------------------------------------------------------------ model management
+    def _request(self, method, path, body=None, timeout=5):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            data = json.dumps(body) if body is not None else None
+            hdrs = {"Content-Type": "application/json"} if body is not None else {}
+            conn.request(method, path, data, hdrs)
+            r = conn.getresponse()
+            return r.status, r.read(256 * 1024).decode("utf-8", "replace")
+        finally:
+            conn.close()
+
+    def model_state(self):
+        """Where the model is in the connector: ready, loading, absent (not loaded) or down."""
+        try:
+            status, text = self._request("GET", "/v1/models/" + urllib.parse.quote(self.model))
+        except (OSError, http.client.HTTPException):
+            return "down"
+        if status == 200:
+            try:
+                ready = _find_key(json.loads(text), "ready")
+            except ValueError:
+                ready = '"ready":true' in text.replace(" ", "")
+            return "ready" if ready else "loading"
+        return "absent" if status == 404 else "down"
+
+    def request_load(self):
+        """Ask the connector to load the model (it answers 202 and loads it in 1 to 3 minutes).
+        Same request as the network monitoring demo's start-demo.sh, so both share one model."""
+        body = {"name": self.model, "description": "Qwen2.5 7B Instruct Unimodal model",
+                "type": "text", "tool_calling": "native", "max_prompt_size": MAX_PROMPT_TOKENS,
+                "enabled": True}
+        try:
+            self._request("POST", "/v1/models", body, timeout=10)
+        except (OSError, http.client.HTTPException):
+            pass
+
+    @staticmethod
+    def model_downloaded():
+        return os.path.isfile(os.path.join(LLM_DIR, "model.dvm"))
+
+    # ------------------------------------------------------------ chat
+    def chat(self, messages, tools=None, max_tokens=300, temperature=0.2, on_text=None,
+             should_stop=None):
+        """One model turn, streamed. Returns (text, tool_calls), tool_calls being
+        [{"id", "name", "arguments" (str)}]. on_text(delta) is called as text arrives."""
+        body = {"model": self.model, "messages": messages, "stream": True,
+                "max_tokens": max_tokens, "temperature": temperature}
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        content, calls = [], {}
+        chunks, t0, t_first = 0, time.monotonic(), None
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        try:
+            conn.request("POST", "/v1/chat/completions", json.dumps(body),
+                         {"Content-Type": "application/json", "Accept": "text/event-stream"})
+            r = conn.getresponse()
+            if r.status != 200:
+                raise LLMError(f"connector answered {r.status}: "
+                               f"{r.read(400).decode('utf-8', 'replace').strip()}")
+            if "event-stream" not in (r.getheader("Content-Type") or ""):
+                # a connector that ignores "stream": one JSON answer
+                msg = json.loads(r.read())["choices"][0]["message"]
+                text = msg.get("content") or ""
+                if text and on_text:
+                    on_text(text)
+                for i, tc in enumerate(msg.get("tool_calls") or []):
+                    fn = tc.get("function") or {}
+                    args = fn.get("arguments", "")
+                    calls[i] = {"id": tc.get("id", ""), "name": fn.get("name", ""),
+                                "arguments": args if isinstance(args, str) else json.dumps(args)}
+                return text, [calls[k] for k in sorted(calls)]
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                except ValueError:
+                    continue
+                for ch in chunk.get("choices") or []:
+                    d = ch.get("delta") or ch.get("message") or {}
+                    if d.get("content"):
+                        if t_first is None:
+                            t_first = time.monotonic()
+                        chunks += 1
+                        content.append(d["content"])
+                        if on_text:
+                            on_text(d["content"])
+                    for tc in d.get("tool_calls") or []:
+                        slot = calls.setdefault(tc.get("index", len(calls)),
+                                                {"id": "", "name": "", "arguments": ""})
+                        if tc.get("id"):
+                            slot["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        name = fn.get("name")
+                        if name:   # some servers repeat the whole name in each chunk
+                            slot["name"] = name if name.startswith(slot["name"]) else slot["name"] + name
+                        args = fn.get("arguments")
+                        if args:
+                            slot["arguments"] += args if isinstance(args, str) else json.dumps(args)
+                if should_stop and should_stop():
+                    break
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
+            raise LLMError(f"no answer from the connector: {e}") from e
+        finally:
+            conn.close()
+        if t_first is not None and chunks > 1:
+            dt = time.monotonic() - t_first
+            self.last_rate = (chunks - 1) / dt if dt > 0 else None
+        return "".join(content), [calls[k] for k in sorted(calls)]

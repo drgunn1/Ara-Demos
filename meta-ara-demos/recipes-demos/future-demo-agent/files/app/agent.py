@@ -1,0 +1,478 @@
+"""The demo agent: Qwen2.5-7B-Instruct on the Ara240 (through the eIQ AAF Connector) with tools
+over the demo registry. No Qt here: the GUI and the command line both use Agent.ask().
+
+How a question is answered
+  1. Clear requests ("what demos are available?", "are the demos up to date?", "run future
+     beets", "stop the network monitor") are recognised by route(); the agent runs that tool
+     itself and asks the model only for a short reply about the result. This is faster (one
+     model turn instead of two) and the 7B model never picks the wrong tool for them.
+  2. Anything else goes to the model with the tools offered (native tool calling, plus tool
+     calls the model writes as text, which Qwen does now and then).
+  3. Facts (demo names, versions, states, URLs) are shown exactly as the tools returned them, as
+     cards in the GUI; the model's text only comments on them. Without the model (still loading,
+     or not answering) the agent still answers clear requests, from the tool results alone.
+
+AGENT_ROUTER=0 sends everything to the model; AGENT_COMMENT=0 skips the model's comment after a
+routed tool.
+"""
+import json
+import os
+import re
+import time
+
+from llm_client import MAX_PROMPT_TOKENS, LLMError
+
+TOOL_NAMES = ("list_demos", "demo_info", "check_updates", "run_demo", "stop_demo", "install_updates")
+USE_ROUTER = os.environ.get("AGENT_ROUTER", "1") != "0"
+USE_COMMENT = os.environ.get("AGENT_COMMENT", "1") != "0"
+MAX_TOOL_ROUNDS = 3
+MAX_TURN_CHARS = 2500        # a reply longer than this has run away
+CHARS_PER_TOKEN = 3.2        # rough, for keeping prompts under the connector's limit
+REPLY_TOKENS = 300
+UPDATE_CHECK_MAX_AGE = 600   # s: install_updates reuses a check this recent
+
+
+def _fn(name, desc, props=None, required=()):
+    return {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": props or {}, "required": list(required)}}}
+
+
+class ToolResult:
+    """What a tool did: text for the model, a card for the screen, and a plain-text answer for
+    when there is no model (lead: one sentence; answer: lead + the data in Markdown)."""
+
+    def __init__(self, name, args, llm, card, lead, answer=None):
+        self.name, self.args, self.llm, self.card, self.lead = name, args, llm, card, lead
+        self.answer = answer or lead
+
+
+# ---------------------------------------------------------------------------------- tools
+class Tools:
+    def __init__(self, registry):
+        self.reg = registry
+        self.last_check = None      # (time, result of check_updates)
+
+    def schemas(self):
+        demos = self.reg.visible()
+        demo = {"type": "string", "enum": [m["id"] for m in demos], "description": "demo id"}
+        opts = sorted({o for m in demos for o in m["options"]})
+        run_props = {"demo": demo}
+        if opts:
+            run_props["option"] = {"type": "string", "enum": opts, "description": "optional way to run it"}
+        return [
+            _fn("list_demos", "List the demos on this board, with version and whether each is running."),
+            _fn("demo_info", "Describe one demo: what it shows and how to use it.", {"demo": demo}, ["demo"]),
+            _fn("check_updates", "Check the online feed: are the demos up to date?"),
+            _fn("run_demo", "Start a demo.", run_props, ["demo"]),
+            _fn("stop_demo", "Stop a running demo.", {"demo": demo}, ["demo"]),
+            _fn("install_updates", "Offer to install available demo updates (the user confirms on screen)."),
+        ]
+
+    def execute(self, name, args):
+        args = args if isinstance(args, dict) else {}
+        try:
+            fn = getattr(self, "_" + name) if name in TOOL_NAMES else None
+            if fn is None:
+                return ToolResult(name, args, f"error: unknown tool {name}", None,
+                                  f"I don't have a tool called {name}.")
+            return fn(**{k: v for k, v in args.items() if k in ("demo", "option")})
+        except TypeError as e:   # missing or wrong arguments from the model
+            return ToolResult(name, args, f"error: {e}", None, "I didn't get which demo you mean.")
+        except Exception as e:  # noqa: BLE001 - a tool failure must not end the conversation
+            return ToolResult(name, args, f"error: {e}", {"type": "error", "message": str(e)},
+                              f"Something went wrong: {e}")
+
+    # -- the tools ------------------------------------------------------------------------
+    def _list_demos(self):
+        st = self.reg.states()
+        lines, md = [], []
+        for d in st:
+            ver = d["installed"] or "not installed"
+            lines.append(f"{d['id']} | {d['title']} | {ver} | {d['state']}"
+                         + (f" | options: {', '.join(d['options'])}" if d["options"] and d["installed"] else ""))
+            md.append(f"- **{d['title']}** ({ver}, {d['state']}): {d['summary']}")
+        n = sum(1 for d in st if d["installed"])
+        lead = (f"There {'is' if n == 1 else 'are'} {n} Ara240 demo{'s' if n != 1 else ''} on this board."
+                if st else "I don't know of any demos yet.")
+        return ToolResult("list_demos", {}, "\n".join(lines) or "no demos", {"type": "demos", "demos": st},
+                          lead, lead + "\n\n" + "\n".join(md))
+
+    def _demo(self, demo):
+        m = self.reg.demos.get(demo) or self.reg.find(demo)
+        if not m or m.get("hidden"):
+            raise LookupError(f"there is no demo called '{demo}' "
+                              f"(demos: {', '.join(x['id'] for x in self.reg.visible())})")
+        return m
+
+    def _demo_info(self, demo):
+        m = self._demo(demo)
+        st = next((d for d in self.reg.states() if d["id"] == m["id"]), {})
+        how = {"gui": "It opens full screen on this display; close it with Esc or Q to come back here.",
+               "web": "It runs as a service with a web dashboard"
+                      + (f" at {st.get('url')}" if st.get("url") else "") + "."}.get(m["kind"], "")
+        opts = f" Options: {', '.join(sorted(m['options']))}." if m["options"] else ""
+        details = m.get("details") or m.get("summary", "")
+        card = {"type": "info", "id": m["id"], "title": m["title"], "details": details, "how": how + opts,
+                "installed": st.get("installed"), "state": st.get("state")}
+        llm = (f"{m['title']} ({st.get('installed') or 'not installed'}, {st.get('state', '?')}): "
+               f"{details} {how}{opts}")
+        return ToolResult("demo_info", {"demo": m["id"]}, llm, card, m.get("summary", m["title"]),
+                          f"**{m['title']}**: {details}\n\n{how}{opts}")
+
+    def _check_updates(self, refresh=True):
+        res = self.reg.check_updates(refresh=refresh)
+        self.last_check = (time.monotonic(), res)
+        ups, err = res["updates"], res["error"]
+        inst = "; ".join(f"{t} {v}" for t, v in res["installed"].items())
+        if err:
+            lead = f"I couldn't reach the update feed: {err.splitlines()[0][:200]}"
+            llm = f"error: {err[:300]}. Installed: {inst}"
+        elif ups:
+            lead = f"{len(ups)} update{'s are' if len(ups) != 1 else ' is'} available."
+            llm = "updates available: " + "; ".join(f"{u['demo']} ({u['package']}) {u['installed']} -> "
+                                                    f"{u['candidate']}" for u in ups)
+        else:
+            lead = "All the demos are up to date."
+            llm = f"all up to date. Installed: {inst}"
+        if res.get("not_installed"):
+            llm += f". In the feed but not installed: {', '.join(res['not_installed'])}"
+        md = "\n".join(f"- **{u['demo']}** `{u['package']}`: {u['installed']} → {u['candidate']}" for u in ups)
+        return ToolResult("check_updates", {}, llm, dict(res, type="updates"), lead,
+                          lead + ("\n\n" + md if md else ""))
+
+    def _run_demo(self, demo, option=None):
+        m = self._demo(demo)
+        opts = [option] if option else []
+        r = self.reg.start(m["id"], opts)
+        card = dict(r, type="action", action="run", title=m["title"])
+        llm = ("ok: " if r["ok"] else "failed: ") + r["message"]
+        return ToolResult("run_demo", {"demo": m["id"], **({"option": option} if option else {})},
+                          llm, card, r["message"])
+
+    def _stop_demo(self, demo):
+        m = self._demo(demo)
+        r = self.reg.stop(m["id"])
+        return ToolResult("stop_demo", {"demo": m["id"]}, ("ok: " if r["ok"] else "failed: ") + r["message"],
+                          dict(r, type="action", action="stop", title=m["title"]), r["message"])
+
+    def _install_updates(self):
+        if self.last_check and time.monotonic() - self.last_check[0] < UPDATE_CHECK_MAX_AGE \
+                and not self.last_check[1]["error"]:
+            res = self.last_check[1]
+        else:
+            res = self._check_updates().card
+        if res["error"]:
+            return ToolResult("install_updates", {}, f"error: {res['error'][:300]}",
+                              dict(res, type="updates"), f"I couldn't reach the update feed: {res['error'][:200]}")
+        ups = res["updates"]
+        if not ups:
+            return ToolResult("install_updates", {}, "nothing to install, all up to date",
+                              dict(res, type="updates"), "Everything is already up to date.")
+        lst = ", ".join(f"{u['demo']} {u['candidate']}" for u in ups)
+        return ToolResult("install_updates", {}, f"waiting for the user to tap Install on screen: {lst}",
+                          {"type": "install_confirm", "updates": ups, "news": res.get("news")},
+                          f"I can install {len(ups)} update{'s' if len(ups) != 1 else ''} ({lst}). "
+                          "Tap **Install now** to start.")
+
+
+# ---------------------------------------------------------------------------------- router
+_UPDATE_INSTALL = re.compile(r"\b(install|apply|get|download|do)\b.*\b(updates?|upgrades?|new versions?)\b"
+                             r"|\bupdate (them|it|everything|all|the demos|now)\b|\bupgrade\b")
+_UPDATE_CHECK = re.compile(r"up[\s-]?to[\s-]?date|\bupdates?\b|\bupgrad|\blatest\b|\bnewer\b|out[\s-]?of[\s-]?date"
+                           r"|\boutdated\b|new versions?|what'?s new")
+_STOP = re.compile(r"\b(stop|close|quit|exit|end|kill|shut|turn off)\b")
+_RUN = re.compile(r"\b(run|start|launch|open|play|show|try|fire up|demo it|turn on)\b")
+_ASK_ABOUT = re.compile(r"\b(what|tell|describe|explain|how|about|info|which|why|does|difference)\b")
+_LIST = re.compile(r"\b(demos?|available|installed|list|options|what can (you|i) (do|run|show|try))\b")
+
+
+def route(text, reg):
+    """(tool, args) for a clear request, or None to let the model decide."""
+    t = text.lower()
+    named = [m for m in reg.find_in_text(text) if not m.get("hidden")]
+    demo = named[0] if named else None
+    if _UPDATE_INSTALL.search(t) and not _ASK_ABOUT.search(t.split(" ")[0]):
+        return "install_updates", {}
+    if _UPDATE_CHECK.search(t) and not (demo and _RUN.search(t)):
+        return "check_updates", {}
+    if demo and _STOP.search(t):
+        return "stop_demo", {"demo": demo["id"]}
+    if demo and _RUN.search(t) and not re.search(r"\b(what|how|why|describe|explain|tell me about)\b", t):
+        args = {"demo": demo["id"]}
+        words = demo.get("option_words", {})
+        for opt in demo["options"]:
+            for w in [opt] + words.get(opt, []):
+                if re.search(rf"\b{re.escape(w.lower())}\b", t):
+                    args["option"] = opt
+                    break
+            if "option" in args:
+                break
+        return "run_demo", args
+    if demo and _ASK_ABOUT.search(t):
+        return "demo_info", {"demo": demo["id"]}
+    if not demo and _LIST.search(t):
+        return "list_demos", {}
+    return None
+
+
+# ---------------------------------------------------------------------------------- cleanup
+_TOOLS_RE = "(?:" + "|".join(TOOL_NAMES) + ")"
+_CUT_RE = re.compile(r"<tool_call>|<\|im_(?:start|end)\|>|<\|endoftext\|>|\n[ \t]*(?:user|assistant|system)[ \t]*\n",
+                     re.I)
+_BARE_CALL_RE = re.compile(r'\{\s*"name"\s*:\s*"\w+"\s*,\s*"arguments"\s*:\s*\{[^{}]*\}\s*\}')
+_FUNC_CALL_RE = re.compile(r"`?\b" + _TOOLS_RE + r"\s*(?:\([^()\n]*\)|\{[^{}\n]*\})`?")
+_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
+_RUNAWAY_RE = re.compile(r"data:image|base64,|\S{150,}|(.{12,}?)\1{4,}", re.S)
+
+
+def clean_text(text, partial=False):
+    """Text of a model turn as it should be shown: no tool-call markup, invented images or
+    invented next turns. partial=True (while streaming) also holds back the unfinished end."""
+    m = _CUT_RE.search(text)
+    if m:
+        text = text[:m.start()]
+    if partial:
+        stripped = text.lstrip()
+        if stripped.startswith("{") or stripped.startswith("`{"):
+            return ""                                   # likely a tool call as JSON: wait
+        text = re.sub(r"<[^>\s]*$", "", text)           # a tag being written
+        text = re.sub(r"`?\b[a-z]+_[a-z_]*\s*[({][^)}\n]*$", "", text)   # a call being written
+        text = re.sub(r"!\[[^\n]*$", "", text)          # an image being written
+        text = re.sub(r"\S+$", "", text).rstrip()       # the word still being written
+    text = _BARE_CALL_RE.sub("", text)
+    text = _FUNC_CALL_RE.sub("", text)
+    text = _IMAGE_RE.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text if partial else text.strip()
+
+
+class StreamFilter:
+    """Feeds streamed deltas through clean_text and passes on only the new clean text."""
+
+    def __init__(self, emit):
+        self.emit, self.raw, self.shown = emit, "", ""
+
+    def feed(self, delta):
+        self.raw += delta
+        self._push(clean_text(self.raw, partial=True))
+
+    def finish(self):
+        self._push(clean_text(self.raw))
+        return clean_text(self.raw)
+
+    def _push(self, clean):
+        if clean.startswith(self.shown) and len(clean) > len(self.shown):
+            self.emit(clean[len(self.shown):])
+            self.shown = clean
+
+    def runaway(self):
+        return len(self.raw) > MAX_TURN_CHARS or bool(_RUNAWAY_RE.search(self.raw[-600:]))
+
+
+def text_tool_calls(text):
+    """Tool calls the model wrote as text: <tool_call>{...}</tool_call>, bare JSON or
+    run_demo(demo="future-beets") / run_demo("future-beets") / list_demos()."""
+    calls = []
+    dec = json.JSONDecoder()
+    for m in re.finditer(r'\{\s*"name"\s*:', text):
+        try:
+            obj, _ = dec.raw_decode(text[m.start():])
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("name") in TOOL_NAMES:
+            args = obj.get("arguments", obj.get("parameters", {}))
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {}
+            calls.append({"id": "", "name": obj["name"], "arguments": json.dumps(args or {})})
+    if calls:
+        return calls
+    for m in re.finditer(r"\b(" + "|".join(TOOL_NAMES) + r")\s*\(([^()\n]*)\)", text):
+        name, inner = m.group(1), m.group(2).strip()
+        args = {}
+        for k, v in re.findall(r'(\w+)\s*=\s*["\']([^"\']*)["\']', inner):
+            args[k] = v
+        if not args and inner:
+            pos = re.findall(r'["\']([^"\']+)["\']', inner)
+            if pos and name in ("demo_info", "run_demo", "stop_demo"):
+                args["demo"] = pos[0]
+        calls.append({"id": "", "name": name, "arguments": json.dumps(args)})
+    return calls
+
+
+# ---------------------------------------------------------------------------------- agent
+class Agent:
+    def __init__(self, registry, llm, llm_ready=lambda: True):
+        self.reg = registry
+        self.llm = llm
+        self.llm_ready = llm_ready
+        self.tools = Tools(registry)
+        self.history = []           # [{"role": "user"|"assistant", "content": str}]
+        self.last_facts = ""        # the last tool result, for follow-up questions
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    # -- prompt ---------------------------------------------------------------------------
+    def system_prompt(self):
+        demos = "\n".join(f"- {m['id']}: {m['title']}"
+                          + (f" (options: {', '.join(sorted(m['options']))})" if m["options"] else "")
+                          for m in self.reg.visible())
+        facts = f"\nLatest tool result: {self.last_facts}" if self.last_facts else ""
+        return ("You are the Future Electronics demo assistant on an NXP i.MX95 FRDM board with a "
+                "Kinara Ara240 NPU. You are Qwen2.5-7B-Instruct running on the Ara240 itself, with no cloud. "
+                "You help people find, update and run the Ara240 demos:\n" + demos + "\n"
+                "Use the tools for facts; never guess versions, states or demo names. The screen shows "
+                "tool results as cards, so don't repeat lists or version numbers: reply in one to three "
+                "short, friendly sentences. Never write URLs no tool gave you, images or code." + facts)
+
+    def _budget_messages(self, system, extra):
+        """System prompt + as much recent history as fits + extra messages."""
+        tools_chars = len(json.dumps(self.tools.schemas()))
+        budget = (MAX_PROMPT_TOKENS - REPLY_TOKENS - 60) * CHARS_PER_TOKEN - tools_chars - len(system) \
+            - sum(len(json.dumps(m)) for m in extra)
+        hist = []
+        for msg in reversed(self.history[-8:]):
+            size = len(msg["content"]) + 20
+            if size > budget:
+                break
+            hist.insert(0, msg)
+            budget -= size
+        while hist and hist[0]["role"] != "user":
+            hist.pop(0)
+        return [{"role": "system", "content": system}] + hist + extra
+
+    # -- one question ---------------------------------------------------------------------
+    def ask(self, text, emit):
+        """Answer one question. emit(kind, data) is called with:
+          ("status", str)    what the agent is doing (show it as a hint)
+          ("text", str)      more reply text (stream it into the reply)
+          ("card", dict)     a tool result to show (see Tools for the shapes)
+          ("done", str)      the whole reply text; the last event
+        """
+        self._stop = False
+        text = text.strip()
+        results, reply = [], ""
+        try:
+            reply = self._answer(text, emit, results)
+        except LLMError as e:
+            print(f"[agent] model error: {e}", flush=True)
+            if not results:
+                routed = route(text, self.reg)
+                if routed:
+                    results.append(self._run_tool(*routed, emit=emit))
+            reply = " ".join(r.lead for r in results) or (
+                "The AI model didn't answer this time. You can still tap the buttons on the right, "
+                "or ask me which demos are available, whether they're up to date, or to run one.")
+            emit("text", reply)
+        self.history += [{"role": "user", "content": text},
+                         {"role": "assistant", "content": reply or "(done)"}]
+        del self.history[:-12]
+        emit("done", reply)
+        return reply
+
+    def _run_tool(self, name, args, emit, call_id=None):
+        hints = {"check_updates": "Checking the update feed…", "install_updates": "Checking the update feed…",
+                 "run_demo": "Starting the demo…", "stop_demo": "Stopping the demo…"}
+        emit("status", hints.get(name, "Looking that up…"))
+        print(f"[agent] tool {name}({json.dumps(args)})", flush=True)
+        r = self.tools.execute(name, args)
+        if r.card:
+            emit("card", r.card)
+        self.last_facts = f"{name}: {r.llm}"[:400]
+        return r
+
+    def _answer(self, text, emit, results):
+        routed = route(text, self.reg) if USE_ROUTER else None
+        ready = self.llm_ready()
+        if not ready:
+            if routed:
+                r = self._run_tool(*routed, emit=emit)
+                results.append(r)
+                emit("text", r.lead)
+                return r.lead
+            msg = ("The AI model isn't ready yet (it may still be loading onto the Ara240). Meanwhile I can "
+                   "tell you which demos are available, check for updates, or start or stop a demo by name.")
+            emit("text", msg)
+            return msg
+
+        if routed:
+            r = self._run_tool(*routed, emit=emit)
+            results.append(r)
+            if not USE_COMMENT:
+                emit("text", r.lead)
+                return r.lead
+            call = {"id": "call_0", "type": "function",
+                    "function": {"name": r.name, "arguments": json.dumps(r.args)}}
+            extra = [{"role": "user", "content": text},
+                     {"role": "assistant", "content": "", "tool_calls": [call]},
+                     {"role": "tool", "tool_call_id": "call_0", "name": r.name, "content": r.llm[:900]}]
+            emit("status", "Thinking on the Ara240…")
+            reply = self._model_turn(self._budget_messages(self.system_prompt(), extra), None, emit)[0]
+            if not reply:
+                emit("text", r.lead)
+                reply = r.lead
+            return reply
+
+        # the model chooses the tools
+        messages = self._budget_messages(self.system_prompt(), [{"role": "user", "content": text}])
+        seen, reply = set(), ""
+        for rnd in range(MAX_TOOL_ROUNDS + 1):
+            emit("status", "Thinking on the Ara240…")
+            tools = self.tools.schemas() if rnd < MAX_TOOL_ROUNDS else None
+            reply, calls = self._model_turn(messages, tools, emit)
+            calls = [c for c in calls if c["name"] in TOOL_NAMES]
+            new = [c for c in calls if (c["name"], c["arguments"]) not in seen][:2]
+            if not new or self._stop:
+                break
+            tc_msgs, tool_msgs = [], []
+            for i, c in enumerate(new):
+                seen.add((c["name"], c["arguments"]))
+                try:
+                    args = json.loads(c["arguments"] or "{}")
+                except ValueError:
+                    args = {}
+                cid = c["id"] or f"call_{rnd}_{i}"
+                r = self._run_tool(c["name"], args, emit=emit)
+                results.append(r)
+                tc_msgs.append({"id": cid, "type": "function",
+                                "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}})
+                tool_msgs.append({"role": "tool", "tool_call_id": cid, "name": c["name"], "content": r.llm[:900]})
+            messages += [{"role": "assistant", "content": reply or "", "tool_calls": tc_msgs}] + tool_msgs
+            if reply:
+                emit("text", "\n\n")
+            if all(r.name in ("run_demo", "stop_demo", "install_updates") for r in results[-len(new):]):
+                # an action: one short reply about it, no more tools
+                emit("status", "Thinking on the Ara240…")
+                reply = self._model_turn(messages, None, emit)[0]
+                break
+        if not reply and results:
+            reply = " ".join(r.lead for r in results[-2:])
+            emit("text", reply)
+        if not reply:
+            reply = "Sorry, I didn't get that. Ask me which demos are available, whether they're up to date, or to run one."
+            emit("text", reply)
+        return reply
+
+    def _model_turn(self, messages, tools, emit):
+        """One streamed model turn: (clean text, tool calls)."""
+        shown = []
+
+        def out(t):
+            shown.append(t)
+            emit("text", t)
+
+        f = StreamFilter(out)
+        raw, calls = self.llm.chat(messages, tools=tools, max_tokens=REPLY_TOKENS, on_text=f.feed,
+                                   should_stop=lambda: self._stop or f.runaway())
+        if f.runaway():
+            print("[agent] runaway model output stopped", flush=True)
+            return "".join(shown).strip(), []
+        clean = f.finish()
+        if tools and not calls:
+            calls = text_tool_calls(raw)
+        return clean, calls

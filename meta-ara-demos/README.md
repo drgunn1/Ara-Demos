@@ -12,6 +12,7 @@ BSP imx-yocto-bsp 6.18.37-2.1.0, Yocto "wrynose", DISTRO fsl-imx-xwayland).
 | `future-beets-neutron-model` | `future-beets-neutron-model` | the same model for the i.MX95's eIQ Neutron NPU (10 MB), for `future-beets --neutron` |
 | `future-beets-videos` | `future-beets-videos` | its video clips (58 MB) |
 | `future-agentic-nms` | `future-agentic-nms`, `future-agentic-nms-capture` | "Future/NXP Agentic AI Network Monitoring System": BACnet anomaly detection with a web dashboard and an AI agent (Qwen2.5-7B on the Ara240) |
+| `future-demo-agent` | `future-demo-agent` | "Ara240 Demo Agent": the AI front end (Qwen2.5-7B on the Ara240) that lists the demos, checks them for updates and runs them; see [Ara240 Demo Agent](#ara240-demo-agent) |
 | `ara-demos-update` | `ara-demos-update` | the boards' update feed (apt source + signing key) and the `ara-demos-update` command; see [Updates](#updates) |
 
 The model and the clips are their own recipes so that an update of the app downloads only the app.
@@ -32,6 +33,7 @@ Then in `conf/local.conf`:
 ```
 IMAGE_INSTALL:append = " future-beets"
 IMAGE_INSTALL:append = " future-agentic-nms"
+IMAGE_INSTALL:append = " future-demo-agent"
 ```
 
 and build the image as usual (or just the package: `bitbake future-beets`).
@@ -172,6 +174,57 @@ The application files in `recipes-demos/future-agentic-nms/files/app` are commit
 github.com/drgunn1/dm-agentic-ai-network-management (branch `bacnet-demo-improvements`). To update
 them, replace that folder with `git archive` of a newer commit (without `tests/`).
 
+## Ara240 Demo Agent
+
+`future-demo-agent` installs the Future Electronics front end for the demos to
+`/opt/ara-demos/future-demo-agent/`, plus `/usr/bin/future-demo-agent`, the unit
+`future-demo-agent.service` (installed, not enabled), settings in `/etc/default/future-demo-agent`
+and the demo manifests in `/usr/share/ara-demos/demos.d/`.
+
+It is a PySide6 window (chat on the left, the demos with Run / Stop on the right) with an agent that
+uses Qwen2.5-7B-Instruct through the eIQ AAF Connector (`http://127.0.0.1:8000/v1`). It asks the
+connector to load the model if it hasn't (the same request as `start-demo.sh`, so the network
+monitoring demo shares the loaded model) and shows the model's state in the header. It needs only
+the Python standard library and PySide6 from the image: nothing is downloaded with pip or uv. If
+the model isn't on the board yet, the window offers to download it (`ara2-fetch-models`, about
+10.5 GB; `bacnet-demo-setup` does the same).
+
+Tools the model can call: `list_demos`, `demo_info`, `check_updates`, `run_demo` (with an option
+such as `neutron`, `windowed`, `quad`, `headless`), `stop_demo` and `install_updates` (it only
+offers: the install starts after a tap on **Install now**, through `ara_demos_update`).
+
+The connector allows only about 2047 tokens of prompt for this model, and a 7B model sometimes
+picks the wrong tool or writes a tool call as text. So:
+
+* Clear requests (which demos, up to date, run / stop / describe a named demo) are recognised by
+  keywords; the agent runs the tool and the model only writes a sentence about the result. This
+  also works while the model is loading. `AGENT_ROUTER=0` sends everything to the model instead.
+* Tool results are shown on screen exactly as the tools return them (cards); the model comments.
+* Tool calls written as text (`<tool_call>`, bare JSON, `run_demo("...")`), invented images and
+  invented next turns are removed from what is shown; runaway output is stopped.
+
+GUI demos are started in a transient unit `demo-agent-<id>.service` (so the agent can pass options
+and stop them), web/service demos with their own service. A GUI demo opens over the agent's window;
+closing it (Esc / Q) brings the agent back.
+
+**Adding a demo.** Add `recipes-demos/future-demo-agent/files/demos.d/<id>.json` (or drop one in
+`/etc/ara-demos/demos.d/` on a board). The fields are described at the top of `files/app/registry.py`;
+the two existing manifests are examples of a GUI demo and a web demo.
+
+```sh
+future-demo-agent                       # full screen;  --windowed: in a window
+future-demo-agent --cli                 # text chat in a terminal (over SSH)
+future-demo-agent --ask "Are the demos up to date?"
+systemctl enable --now future-demo-agent
+```
+
+To make it the board's front end at boot, add `SYSTEMD_AUTO_ENABLE:future-demo-agent = "enable"` to
+`conf/local.conf`.
+
+Tests (on a PC, no board needed: a fake connector, systemd and update feed):
+`cd recipes-demos/future-demo-agent/tests && python3 -m unittest -v test_agent`. With PySide6
+installed, `python3 gui_preview.py` shows the window with a fake board and model.
+
 ## Updates
 
 Boards update their demo packages over the internet from a signed apt feed: the assets of the
@@ -235,6 +288,7 @@ message goes into the feed's `NEWS`, which boards show as "What's new".
 * Model (`future-beets-model`): trained with Ultralytics YOLO11 (**AGPL-3.0**) on PhenoBench
   (CC BY-SA 4.0). Check the Ultralytics licence before shipping it in a product.
 * Videos (`future-beets-videos`): derived from PhenoBench (CC BY-SA 4.0).
+* `future-demo-agent`: Proprietary (see `recipes-demos/future-demo-agent/files/LICENSE.txt`).
 * `future-agentic-nms`: BSD-3-Clause (NXP), see `recipes-demos/future-agentic-nms/files/app/LICENSE.txt`.
   The Python packages it downloads on the board have their own licences.
 * The Future Electronics logo is a trademark of Future Electronics. The NXP logo is a trademark of NXP.

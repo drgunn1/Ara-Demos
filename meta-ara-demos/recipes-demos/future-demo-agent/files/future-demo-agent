@@ -1,0 +1,13 @@
+#!/bin/sh
+# Future Electronics Ara240 Demo Agent: ask which demos there are, whether they are up to date,
+# and have it run them. Options are passed through:
+#   future-demo-agent              full screen on the Weston display
+#   future-demo-agent --windowed   in a window
+#   future-demo-agent --cli        text chat in this terminal (e.g. over SSH)
+case " $* " in
+    *" --cli "*|*" --ask "*|*" --list-manifests "*|*" -h "*|*" --help "*) ;;
+    *) export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/0} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0} \
+              QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-wayland} ;;
+esac
+export PYTHONUNBUFFERED=1
+exec python3 /opt/ara-demos/future-demo-agent/demo_agent.py "$@"
