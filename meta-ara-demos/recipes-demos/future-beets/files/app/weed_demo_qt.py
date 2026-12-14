@@ -7,8 +7,12 @@ straight into a native child surface of this Qt window, so no video frame passes
 or Qt (PySide6 holds the GIL while Qt paints, which starved the inference threads when Qt drew the
 frames). Qt draws everything else: title, logo, statistics, buttons and the info page.
 
-Source: the drop-down picks all clips, one clip, a live camera (V4L2: USB UVC or MIPI; best mode
-near 1024x576 at >= 25 fps, found automatically and on hot-plug) or "Browse..." for any video file.
+Videos at once (stats panel, keys 1 / 2 / 4, --clips): 1, 2 side by side or 4 in a 2x2 mosaic, sharing
+the Ara240. Source: the drop-down sets what a video plays (with several: the one picked under
+"Source list sets", or Tab): all clips, one clip, a live camera (V4L2: USB UVC, or MIPI through
+libcamera and the ISP; best mode near 1024x576 at >= 25 fps, found automatically and on hot-plug)
+or "Browse..." for any video file. A camera can be in one video at a time. From the command line:
+--clips 2 --video 1=camera --video 2=all  (K=all | a file | camera | cameraN).
 Controls: buttons, or keys Space/P (play/pause), W (boxes), H (headless), I (info), Esc/Q (close).
 Updates: with the ara-demos-update package, the app checks the demos' package feed (30 s after start,
 then every 6 hours; ARA_DEMOS_UPDATE_CHECK=0 turns that off), shows "Update available" in the header
@@ -19,6 +23,7 @@ Remote:  pkill -USR1 -f "python3 [w]eed_demo_qt"  (pause)    pkill -USR2 -f "pyt
 """
 import argparse
 import html
+import json
 import os
 import signal
 import subprocess
@@ -55,6 +60,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LOGO = os.path.join(HERE, "assets", "future_electronics_logo.svg")
 TITLE = "Future Beets the Weeds"
 GREEN, DARK_GREEN = "#00ab67", "#008348"
+MULTI = (2, 4)  # videos at once the Source list offers (side by side, 2x2 mosaic); 1 = normal
+MAX_VIDEOS = max(MULTI)
+MULTI_NAMES = {2: "side by side", 4: "2×2 mosaic"}
+LAYOUT_NAMES = {1: "1", 2: "2  (side by side)", 4: "4  (2×2)"}
+TILE_W = 768  # several videos: each video is scaled to this width on the G2D before the boxes are blended
 
 INFO_HTML = f"""
 <h2 style="color:{DARK_GREEN}">{TITLE}</h2>
@@ -112,8 +122,21 @@ found automatically when they are plugged in; the mode nearest the model's 1024&
 25 fps or more is used. The model was trained on top-down field images, so point the camera
 straight down at plants from about 1 m for meaningful results.</p>
 
+<h3>Several videos at once</h3>
+<p><b>Videos at once</b> (in the panel, or keys 1, 2, 4) shows 1 video, 2 side by side or 4 in a 2&times;2
+mosaic. Each video plays its own source: pick the video under <b>Source list sets</b> (or press Tab),
+then choose clips, a clip or a camera in the Source list. A camera can be in one video at a time:
+choosing it for another video moves it there. Each video is a complete pipeline (H.264 decode on the
+VPU or a camera, G2D conversion), and all the videos' frames go through the
+<b>one Ara240</b>. Each video's inference runs in a process of its own, fed with the video's frames
+as DMA buffers (no copies). Here the i.MX95's CPU is the limit, not the Ara240: the videos play at
+about 60 fps (cameras at their own rate); each video's boxes are updated about 30 times a second
+with two, about 13&ndash;16 with four. Detections and
+the inference rate in the panel are totals for the videos; times are averages.</p>
+
 <h3>Controls</h3>
-<p><b>Play/Pause</b> (Space or P) &middot; <b>Boxes on/off</b> (W) &middot; <b>Headless</b> (H) &middot; <b>Info</b> (I) &middot; <b>Close</b> (Esc or Q)</p>
+<p><b>Play/Pause</b> (Space or P) &middot; <b>Boxes on/off</b> (W) &middot; <b>Headless</b> (H) &middot; <b>Info</b> (I) &middot; <b>Close</b> (Esc or Q)
+&middot; <b>1, 2, 4</b> videos at once &middot; <b>Tab</b> next video for the Source list</p>
 """
 
 STYLE = f"""
@@ -229,15 +252,90 @@ class VideoHost(QWidget):
         p.end()
 
 
+class RemoteInference:
+    """A video's inference in its own process (infer_worker.py), for the mosaic: four engines in
+    this process would share one interpreter lock (see infer_worker.py). The video's pipeline here
+    sends its G2D frames through a unixfdsink; the worker sends back detections and statistics,
+    which go into the QtDemo as if it had made them itself."""
+
+    def __init__(self, demo, sock):
+        self.demo, self.sock = demo, sock
+        a = demo.a
+        self.proc = subprocess.Popen(
+            [sys.executable, os.path.join(HERE, "infer_worker.py"), "--model", a.model, "--ioparams", a.ioparams,
+             "--weed-conf", str(a.weed_conf), "--beet-conf", str(a.beet_conf), "--scales", a.scales],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+            preexec_fn=self.worker_init)
+        threading.Thread(target=self.reader, daemon=True, name="remote-inference").start()
+
+    NICE = int(os.environ.get("FB_WORKER_NICE", "10"))
+
+    @staticmethod
+    def worker_init():
+        weed_demo._die_with_parent()
+        # the CPU is the limit with four videos: below the app, so the videos keep playing
+        # smoothly and inference gets what is left (the NPU is not the limit)
+        os.nice(RemoteInference.NICE)
+
+    def source(self, W, H, name):
+        """The video's pipeline has been (re)built: connect to its socket."""
+        try:
+            self.proc.stdin.write(f"src {self.sock} {W} {H} {name}\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+
+    def reader(self):
+        d = self.demo
+        for line in self.proc.stdout:
+            kind, _, payload = line.partition(" ")
+            try:
+                obj = json.loads(payload)
+            except ValueError:
+                continue
+            if kind == "R":
+                now = time.perf_counter()
+                with d.lock:
+                    d.dets = [tuple(r) + (1.0,) for r in obj]  # + aim visibility (not sent)
+                    d.inf_times = (d.inf_times + [now])[-60:]
+                    d.total_inf += 1
+                if d.ov is not None:
+                    if weed_demo.gstfast.HAVE_FBOV and not d.hud and not d.cropped:
+                        d.build_overlay()  # handed to libfbov's C thread
+                    else:
+                        d.ov_event.set()
+            elif kind == "S":
+                d.inf_ms, d.pre_ms, d.dec_ms = obj["inf_ms"], obj["pre_ms"], obj["dec_ms"]
+                d.lag, d.skipped = obj["lag"], obj["skipped"]
+
+    def close(self):
+        try:
+            self.proc.stdin.write("quit\n")
+            self.proc.stdin.close()
+            self.proc.wait(3)
+        except Exception:  # noqa: BLE001  (worker already gone, or slow to quit)
+            self.proc.kill()
+            try:  # close() failed while flushing: close again so the finaliser has nothing to flush
+                self.proc.stdin.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 class QtDemo(weed_demo.Demo):
-    def __init__(self, a, app):
+    """One video: its pipeline and its panel (VideoHost). The app's main QtDemo also drives the
+    other videos shown at once (peers): the buttons act on all of them."""
+
+    def __init__(self, a, app, wl=None):
         super().__init__(a)
         self.app = app
         self.loop = app  # Demo calls self.loop.quit()
         self.hud = False  # stats and buttons are in the Qt window; the video only gets the boxes
         self.sink = None
         self.video = VideoHost(self)
-        self.wl = WaylandEmbed()
+        self.wl = wl or WaylandEmbed()
+        self.peers = []  # the other mosaic videos while the mosaic runs (main QtDemo only)
+        self.first = None  # what run() starts with (default: the play list)
+        self.remote = None  # RemoteInference while in the mosaic
 
     def build(self, path):
         p = super().build(path)  # display tail ends in "waylandsink name=ws" (see main())
@@ -246,9 +344,26 @@ class QtDemo(weed_demo.Demo):
             self.wl.attach(self.sink, self.video)
         return p
 
+    def stop(self):
+        """Stop this video's pipeline (it can be started again with play_sources)."""
+        if getattr(self, "pipe", None) is not None:
+            self.pipe.set_state(Gst.State.NULL)
+            self.pipe = None
+        if self.ov is not None:
+            weed_demo.gstfast.release_boxes(self.ov)
+        self.ov = self.sink = self.disp_sink = None
+        with self.lock:
+            self.dets, self.lag = [], None
+            self.inf_times = []
+
     def toggle_headless(self, *_):
         super().toggle_headless()  # rebuilds the pipeline with / without the display
         self.video.update()  # waylandsink's surface is gone: repaint the panel (message or background)
+        for p in self.peers:
+            if p.headless != self.headless:
+                p.headless = self.headless
+                p.restart_current()
+            p.video.update()
         self.ui_sync()
         return False
 
@@ -258,31 +373,48 @@ class QtDemo(weed_demo.Demo):
         if pipe is None:
             return False
         self.paused = not self.paused
-        self.apply_pause(pipe)  # files: PAUSED / PLAYING; live camera: freeze the picture
+        for d in [self] + self.peers:
+            d.paused = self.paused
+            if getattr(d, "pipe", None) is not None:
+                d.apply_pause(d.pipe)  # files: PAUSED / PLAYING; live camera: freeze the picture
         print("paused" if self.paused else "resumed", flush=True)
         self.ui_sync()
         return False
 
     def toggle_boxes(self, *_):
         super().toggle_boxes()  # redraws the paused frame (seek to the same position)
+        for p in self.peers:
+            p.show_boxes = self.show_boxes
+            p.redraw_paused()
         self.ui_sync()
         return False
 
     def close_now(self, *_):
-        """Stop the pipeline while Qt's event loop still runs (waylandsink shares Qt's Wayland
+        """Stop the pipelines while Qt's event loop still runs (waylandsink shares Qt's Wayland
         connection; tearing it down after the loop has ended hung on exit), then quit."""
         print("closing", flush=True)
-        if getattr(self, "pipe", None) is not None:
-            self.pipe.set_state(Gst.State.NULL)
-            self.pipe = None
+        for d in self.peers + [self]:
+            d.stop()
+            d.set_remote(None)
         self.stop_metrics()
         self.app.quit()
         return False
 
     def start_next(self):
         r = super().start_next()
+        if self.remote is not None and getattr(self, "pipe", None) is not None and self.frame_wh:
+            self.remote.source(*self.frame_wh, os.path.basename(self.source))
         self.ui_sync()
         return r
+
+    def set_remote(self, sock):
+        """Inference in a worker process fed through `sock` (None: back in this process)."""
+        if self.remote is not None:
+            self.remote.close()
+            self.remote = None
+        self.remote_sock = sock
+        if sock:
+            self.remote = RemoteInference(self, sock)
 
     def ui_sync(self):
         if hasattr(self, "btn_pause"):
@@ -302,7 +434,7 @@ class QtDemo(weed_demo.Demo):
         signal.signal(signal.SIGRTMIN, lambda *_: GLib.idle_add(self.toggle_headless))
         for sig in (signal.SIGINT, signal.SIGTERM):
             _signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: self.close_now() or False)
-        QTimer.singleShot(300, self.start_next)  # after the window has its final size
+        QTimer.singleShot(300, self.first or self.start_next)  # after the window has its final size
         self.app.exec()
         print(f"total inferences: {self.total_inf}", flush=True)
 
@@ -420,6 +552,28 @@ class Window(QWidget):
         stat("disp", "Display rate")
         stat("lag", "Capture → aim")
         section("VIDEO")
+        # videos at once (1, 2 side by side, 4 in a 2x2 mosaic) and, with several, which of them the
+        # Source list sets (numbered left to right, top to bottom). Here, not in the button row:
+        # that row is close to the screen width already (see paused_label)
+        combo_css = ("QComboBox{background:#2b3236; color:white; font-size:17px; border:2px solid #3a4348;"
+                     " border-radius:8px; padding:4px 10px;} QComboBox:hover{border-color:%s;}"
+                     " QComboBox QAbstractItemView{background:#2b3236; color:white; font-size:17px;"
+                     " selection-background-color:%s;}" % (GREEN, DARK_GREEN))
+        self.nbox, self.pbox = QComboBox(), QComboBox()
+        for n in (1,) + MULTI:
+            self.nbox.addItem(LAYOUT_NAMES[n], n)
+        self.nbox.activated.connect(lambda i: self.set_layout(self.nbox.itemData(i)))
+        self.pbox.activated.connect(self.select_panel)
+        for key, name, box in (("layout", "Videos at once", self.nbox), ("panel", "Source list sets", self.pbox)):
+            k = QLabel(name)
+            k.setProperty("class", "key")
+            box.setStyleSheet(combo_css)
+            g.addWidget(k, row, 0)
+            g.addWidget(box, row, 1)
+            self.keys[key] = k
+            row += 1
+        self.keys["panel"].hide()
+        self.pbox.hide()
         stat("type", "Source")
         stat("res", "Resolution")
         stat("zoom", "Zoom")
@@ -429,10 +583,28 @@ class Window(QWidget):
         row += 1
         g.setRowStretch(row, 1)
 
+        # video area: one panel, two side by side or a 2x2 mosaic (the main video top left). Each panel is
+        # its own native surface that its video's waylandsink draws into.
+        self.peers = [QtDemo(demo.a, demo.app, demo.wl) for _ in range(MAX_VIDEOS - 1)]
+        grid = self.grid = QWidget()
+        gl = QGridLayout(grid)
+        gl.setContentsMargins(0, 0, 0, 0)
+        gl.setSpacing(6)
+        gl.addWidget(demo.video, 0, 0)
+        for i, p in enumerate(self.peers, 1):
+            gl.addWidget(p.video, i // 2, i % 2)
+            p.video.hide()
+
         mid = QHBoxLayout()
         mid.setContentsMargins(16, 16, 16, 8)
         mid.setSpacing(16)
-        mid.addWidget(demo.video, 1)
+        # two videos side by side get 16:9 panels, centred (see set_layout); one or four fill the area
+        gcol = QVBoxLayout()
+        gcol.setContentsMargins(0, 0, 0, 0)
+        gcol.addStretch(1)
+        gcol.addWidget(grid, 100)
+        gcol.addStretch(1)
+        mid.addLayout(gcol, 1)
         mid.addWidget(panel)
 
         # buttons
@@ -462,14 +634,15 @@ class Window(QWidget):
         # sized by the layout, not by the longest entry (long clip or camera names must not
         # push the window past the screen width)
         self.src.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.src.setMinimumContentsLength(12)  # row minimum ~1840 px of the 1920 px screen
+        self.src.setMinimumContentsLength(8)  # leaves room for the Videos boxes in the 1920 px row
         self.src.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.src.setStyleSheet(
             "QComboBox{background:#2b3236; color:white; font-size:19px; border:2px solid #3a4348; border-radius:10px;"
             " padding:12px 16px;} QComboBox:hover{border-color:%s;}"
             " QComboBox QAbstractItemView{background:#2b3236; color:white; font-size:19px;"
             " selection-background-color:%s;}" % (GREEN, DARK_GREEN))
-        self.src.setToolTip("Space / P play-pause    W boxes    H headless    I info    Esc / Q close")
+        self.src.setToolTip("Space / P play-pause    W boxes    H headless    I info    Esc / Q close\n"
+                            "1 / 2 / 4 videos at once    Tab next video (what Source sets)")
         bl.addWidget(self.src)
         bl.addStretch(1)
         bl.addWidget(close)
@@ -484,7 +657,10 @@ class Window(QWidget):
 
         for keys, fn in ((("Space", "P"), demo.toggle_pause), (("W",), demo.toggle_boxes),
                          (("H",), demo.toggle_headless), (("I",), self.show_info),
-                         (("Escape", "Q"), demo.close_now)):
+                         (("Escape", "Q"), demo.close_now),
+                         (("1",), lambda: self.set_layout(1)), (("2",), lambda: self.set_layout(2)),
+                         (("4",), lambda: self.set_layout(4)),
+                         (("Tab",), lambda: self.select_panel((self.panel + 1) % self.n_videos))):
             for k in keys:
                 QShortcut(QKeySequence(k), self, activated=fn)
 
@@ -502,6 +678,9 @@ class Window(QWidget):
         self.files = sorted(demo.files)
         self.extra_files = []
         self.cameras = []
+        self.n_videos = 1  # videos shown at once
+        self.panel = 0  # the video the Source list sets
+        self.panel_src = [("all",)] * MAX_VIDEOS  # what each video plays (kept when the layout changes)
         self.src.activated.connect(self.on_source)
         self.watch_cameras()  # before the first listing: it is the one libcamera camera manager
         self.fill_sources(select=("all",))
@@ -563,20 +742,106 @@ class Window(QWidget):
         self.play(data)
 
     def play(self, data):
+        """Source list choice: what the selected video (self.panel) plays."""
+        data = tuple(data)
         self.current = data
         i = self.index_of(data)
         if i >= 0 and i != self.src.currentIndex():
             self.src.blockSignals(True)
             self.src.setCurrentIndex(i)
             self.src.blockSignals(False)
-        d = self.demo
-        if data[0] == "all":
-            print("source: all clips", flush=True)
-            d.play_sources(self.files)
+        if data[0] == "camera":  # a camera opens in one pipeline only: it moves to this video
+            for k in range(self.n_videos):
+                if k != self.panel and self.panel_src[k] == data:
+                    self.panel_src[k] = ("all",)
+                    self.start_panel(k)
+        self.panel_src[self.panel] = data
+        self.start_panel(self.panel)
+        self.demo.ui_sync()
+
+    def chans(self):
+        """The QtDemos shown now: the main one (video 1) and its peers."""
+        return [self.demo] + self.demo.peers
+
+    def start_panel(self, k):
+        x, src = self.chans()[k], self.panel_src[k]
+        label = f"video {k + 1}: " if self.n_videos > 1 else ""
+        if src[0] == "all":
+            nf = len(self.files)
+            print(f"source: {label}all clips", flush=True)
+            # several videos: each goes through the clips from a different one
+            x.play_sources(self.files[k % nf:] + self.files[:k % nf] if nf else [])
         else:
-            print(f"source: {sources.describe(data[1])}", flush=True)
-            d.play_sources([data[1]])  # one clip loops (--loop); a camera runs until changed
-        d.ui_sync()
+            print(f"source: {label}{sources.describe(src[1])}", flush=True)
+            x.play_sources([src[1]])  # one clip loops (--loop); a camera runs until changed
+
+    def select_panel(self, k):
+        """Which video the Source list sets (shows what that video plays)."""
+        self.panel = max(0, min(k, self.n_videos - 1))
+        if self.pbox.currentIndex() != self.panel:
+            self.pbox.setCurrentIndex(self.panel)
+        self.current = self.panel_src[self.panel]
+        self.src.blockSignals(True)
+        self.src.setCurrentIndex(max(self.index_of(self.current), 0))
+        self.src.blockSignals(False)
+        self.update_stats()
+
+    def set_layout(self, n):
+        """1, 2 (side by side) or 4 (2x2 mosaic) videos at once, each playing its own source
+        (panel_src: clips, one clip, a camera). With several videos each has its own pipeline
+        (VPU decode or camera, G2D, display with overlay) and its own panel; each video's
+        inference (int8, Ara240, decode) runs in a worker process of its own (RemoteInference /
+        infer_worker.py), fed with its G2D frames through a unixfdsink, and the Ara240 is shared
+        by them. The display branch scales each video down to tile size on the G2D before the
+        boxes are blended in. One video: inference in this process, as always."""
+        if n not in (1,) + MULTI:
+            return
+        d = self.demo
+        old = self.n_videos
+        for x in [d] + self.peers:
+            x.stop()
+        chans = [d] + self.peers[: n - 1]
+        for p in self.peers[n - 1:]:  # not shown now: hide, free their workers
+            p.set_remote(None)
+            p.video.hide()
+        for p in chans[1:]:
+            p.video.show()
+        d.peers = chans[1:]
+        # side by side: 16:9 panels. Taller-than-wide panels (~740x860 here) crashed Weston (its G2D
+        # renderer, scaling the video into them); one or four videos fill the area as before
+        gw = self.grid.width()
+        self.grid.setMaximumHeight(round((gw - 6) / 2 * 9 / 16) if n == 2 and gw > 100 else 16777215)
+        # cameras of videos no longer shown are free again; a camera may only be in one video
+        for k in range(n, MAX_VIDEOS):
+            if self.panel_src[k][0] == "camera":
+                self.panel_src[k] = ("all",)
+        for k, x in enumerate(chans):
+            if n == 1:
+                x.set_remote(None)  # back to inference in this process
+                x.display_max_w = weed_demo.DISPLAY_MAX_W
+            else:
+                if x.remote is None:  # workers load the model once and stay while n > 1
+                    x.set_remote(f"/tmp/future-beets-mosaic-{os.getpid()}-{k}.sock")
+                x.display_max_w = TILE_W
+            x.headless, x.show_boxes, x.paused = d.headless, d.show_boxes, False
+        self.n_videos = n
+        if self.nbox.currentIndex() != self.nbox.findData(n):
+            self.nbox.setCurrentIndex(self.nbox.findData(n))
+        self.pbox.clear()
+        for k in range(n):
+            self.pbox.addItem(f"Video {k + 1}", k)
+        self.pbox.setVisible(n > 1)
+        self.keys["panel"].setVisible(n > 1)
+        if old != n:
+            print(f"videos: {n}" + (f" ({MULTI_NAMES[n]})" if n > 1 else ""), flush=True)
+        self.select_panel(min(self.panel, n - 1))
+
+        def go():  # after the grid has laid the panels out (waylandsink takes their size)
+            for k in range(n):
+                self.start_panel(k)
+            d.ui_sync()
+
+        QTimer.singleShot(300, go)
 
     def watch_cameras(self):
         """One device monitor for the app: lists cameras and refreshes the list on hot-plug.
@@ -760,40 +1025,65 @@ class Window(QWidget):
         """Start the demo again in this process with the same arguments (new code, model, videos)."""
         print("restarting after update", flush=True)
         d = self.demo
-        if getattr(d, "pipe", None) is not None:
-            d.pipe.set_state(Gst.State.NULL)
-            d.pipe = None
+        for x in d.peers + [d]:
+            x.stop()
+            x.set_remote(None)
         d.stop_metrics()
         sys.stdout.flush()
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
     def update_stats(self):
+        """Statistics of the video, or of the whole mosaic: detections and inference rate are
+        totals, times are averages over the videos, display rate is per video."""
         d = self.demo
-        with d.lock:
-            dets, times = list(d.dets), list(d.inf_times)
-        fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 2 and not d.paused else 0.0
-        dfps = d.display_fps() or 0.0  # the display sink's own count of rendered frames
-        nw = sum(x[5] == 1 for x in dets)
+        chans = [d] + d.peers
+        multi = len(chans) > 1
+        nw = nb = 0
+        fps, dfps, lags = [], [], []
+        # capture -> aim needs the camera's timestamps on this process's clock: one camera video only
+        # (a worker process has a clock of its own; there it is frame -> aim, as for files)
+        live = not multi and sources.is_camera(getattr(d, "source", ""))
+        for x in chans:
+            with x.lock:
+                dets, times = list(x.dets), list(x.inf_times)
+            w = sum(k[5] == 1 for k in dets)
+            nw, nb = nw + w, nb + len(dets) - w
+            fps.append((len(times) - 1) / (times[-1] - times[0]) if len(times) > 2 and not x.paused else 0.0)
+            dfps.append(x.display_fps() or 0.0)  # the display sink's own count of rendered frames
+            if x.lag and not x.paused:  # camera: capture -> aim point ready; file: decoded frame -> aim
+                m = x.lag["mean"]
+                lags.append(m[5] if live else m[5] - m[0])
+        mean = lambda v: sum(v) / len(v) if v else 0.0
         self.vals["weeds"].setText(str(nw))
-        self.vals["beets"].setText(str(len(dets) - nw))
-        self.vals["fps"].setText(f"{fps:.1f} FPS")
-        self.vals["infer"].setText(f"{d.inf_ms:.1f} ms")
+        self.vals["beets"].setText(str(nb))
+        self.keys["fps"].setText(f"Inference rate ({len(chans)} videos)" if multi else "Inference rate")
+        self.vals["fps"].setText(f"{sum(fps):.1f} FPS")
+        self.vals["infer"].setText(f"{mean([x.inf_ms for x in chans]):.1f} ms")
         self.vals["npu"].setText("--" if d.npu_util is None else f"{d.npu_util:.0f} %")
         self.vals["temp"].setText("--" if d.npu_temp is None else f"{d.npu_temp:.0f} °C")
-        self.vals["pre"].setText(f"{d.pre_ms:.1f} ms")
-        self.vals["post"].setText(f"{d.dec_ms:.1f} ms")
-        self.vals["disp"].setText("off (headless)" if d.headless else f"{dfps:.0f} fps")
-        # camera: capture timestamp -> aim point ready; file: frame decoded -> aim point ready
-        live = sources.is_camera(getattr(d, "source", ""))
+        self.vals["pre"].setText(f"{mean([x.pre_ms for x in chans]):.1f} ms")
+        self.vals["post"].setText(f"{mean([x.dec_ms for x in chans]):.1f} ms")
+        self.keys["disp"].setText("Display rate (each)" if multi else "Display rate")
+        self.vals["disp"].setText("off (headless)" if d.headless else f"{mean(dfps):.0f} fps")
         self.keys["lag"].setText("Capture → aim" if live else "Frame → aim")
-        L = d.lag
-        if L and not d.paused:
-            m = L["mean"]
-            self.vals["lag"].setText(f"{m[5]:.0f} ms" if live else f"{m[5] - m[0]:.0f} ms")
-        else:
-            self.vals["lag"].setText("--")
+        self.vals["lag"].setText(f"{mean(lags):.0f} ms" if lags else "--")
         self.vals["zoom"].setText("fit" if getattr(d, "zoom", None) is None else f"{d.zoom:g}×")
         self.vals["model"].setText(f"{d.in_w}×{d.in_h} int8")
+        if multi:
+            srcs = [getattr(x, "source", "") for x in chans]
+            ncam = sum(map(sources.is_camera, srcs))
+            parts = [f"{ncam} camera{'s' * (ncam > 1)}" if ncam else "",
+                     f"{len(chans) - ncam} file{'s' * (len(chans) - ncam > 1)}" if ncam < len(chans) else ""]
+            self.vals["type"].setText(" + ".join(p for p in parts if p))
+            sizes = {x.frame_wh for x in chans if x.frame_wh}
+            wh = next(iter(sizes)) if len(sizes) == 1 else None
+            self.vals["res"].setText(f"{len(chans)} × {wh[0]}×{wh[1]}" if wh else "mixed" if sizes else "--")
+            # one line per video; ▸ marks the one the Source list sets
+            self.clip.setText("\n".join(
+                f"{'▸' if i == self.panel else '  '} {i + 1}  "
+                f"{sources.describe(s) if sources.is_camera(s) else getattr(x, 'name', '')}"
+                for i, (x, s) in enumerate(zip(chans, srcs))))
+            return
         self.clip.setText(getattr(d, "name", ""))
         src = getattr(d, "source", "")
         if sources.is_camera(src):
@@ -823,6 +1113,13 @@ def main():
     ap.add_argument("--shot-after", type=float, default=10.0)
     ap.add_argument("--report-every", type=float, default=0, help="print stats + capture->aim timing every N seconds")
     ap.add_argument("--headless", action="store_true", help="start with the video display off (Headless button)")
+    ap.add_argument("--clips", type=int, choices=(1,) + MULTI, default=1,
+                    help="videos at once: 1, 2 (side by side) or 4 (2x2 mosaic); also the Videos button")
+    ap.add_argument("--quad", action="store_const", const=4, dest="clips", help="same as --clips 4")
+    ap.add_argument("--video", action="append", default=[], metavar="K=SOURCE",
+                    help="what video K (1-4, left to right, top to bottom) plays: 'all' (all clips, the "
+                         "default), a video file, or 'camera' / 'cameraN' (the first / Nth camera found); "
+                         "repeat for each video, e.g. --clips 2 --video 1=camera --video 2=all")
     a = ap.parse_args()
     a.out_dir = None
     a.display_sink = "imxvideoconvert_g2d ! waylandsink name=ws sync=true"
@@ -833,6 +1130,30 @@ def main():
     app = QApplication(sys.argv[:1])
     demo = QtDemo(a, app)
     win = Window(demo)
+    for spec in a.video:  # --video K=SOURCE
+        k, _, s = spec.partition("=")
+        if not k.isdigit() or not 1 <= int(k) <= max(a.clips, 1) or not s:
+            sys.exit(f"--video {spec}: expected K=SOURCE with K from 1 to {a.clips} (--clips)")
+        if s == "all":
+            src = ("all",)
+        elif s.startswith("camera"):
+            n = int(s[6:] or 1)
+            if not 1 <= n <= len(win.cameras):
+                sys.exit(f"--video {spec}: {len(win.cameras)} camera(s) found")
+            src = ("camera", win.cameras[n - 1])
+        else:
+            src = ("file", os.path.abspath(s))
+            if not os.path.exists(src[1]):
+                sys.exit(f"--video {spec}: no such file")
+            if src[1] not in win.files + win.extra_files:
+                win.extra_files.append(src[1])
+        if src[0] == "camera" and src in win.panel_src:
+            sys.exit(f"--video {spec}: that camera is already in another video")
+        win.panel_src[int(k) - 1] = src
+    if a.video:
+        win.fill_sources(select=win.panel_src[0])
+    if a.clips > 1 or a.video:
+        demo.first = lambda: win.set_layout(a.clips)
     if a.windowed:
         win.resize(1600, 900)
         win.show()
@@ -844,7 +1165,8 @@ def main():
 
         QTimer.singleShot(int(a.shot_after * 1000), shot)
     if a.report_every:
-        rep = QTimer(app, interval=int(a.report_every * 1000), timeout=demo.report)
+        rep = QTimer(app, interval=int(a.report_every * 1000),
+                     timeout=lambda: [x.report() for x in [demo] + demo.peers])
         rep.start()
     demo.run()
 

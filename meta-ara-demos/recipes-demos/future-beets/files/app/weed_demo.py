@@ -75,6 +75,14 @@ def _die_with_parent():
 class Demo:
     def __init__(self, a):
         self.a = a
+        self.streams = a.streams  # tensor_filter instances (the Qt mosaic uses 1 per video)
+        self.display_max_w = DISPLAY_MAX_W  # the Qt mosaic shows smaller tiles: scales down further
+        # prepare a frame for the NPU only when a stream can take it (the Qt mosaic: four videos at
+        # 60 fps would otherwise prepare ~240 frames/s for ~90 inferences/s)
+        self.lazy_pre = False
+        self.pending_raw = None  # lazy_pre: newest G2D frame (GstSample) waiting for a free stream
+        self.remote_sock = None  # set: inference runs in infer_worker.py, fed through this unixfd socket
+        self.appsrcs, self.nns, self.busy = [], [], []
         self.qp = qparams_from_ioparams(a.ioparams)
         self.conf = (a.beet_conf, a.weed_conf)
         self.lock = threading.Lock()
@@ -144,24 +152,58 @@ class Demo:
         v = info.get_video_streams()[0]
         return v.get_width(), v.get_height()
 
-    def build(self, path):
-        W, H = sources.size_of(path) or self.video_size(path)
+    def fit(self, name, W, H):
+        """Where a W x H frame of video `name` goes in the model input (self.crop, fit_w / fit_h,
+        pad, lb_scale); returns the videocrop step for the inference branch ('' if none)."""
         # per-video zoom so plants are about training size (video_scales.json, by filename prefix);
         # output sizes are multiples of 16 so G2D doesn't pad rows (578 -> 580 broke the reshape)
-        cfg = next((v for k, v in self.scales.items() if os.path.basename(path).startswith(k)), {})
+        cfg = next((v for k, v in self.scales.items() if os.path.basename(name).startswith(k)), {})
         self.zoom = cfg.get("scale")
         self.crop, (self.fit_w, self.fit_h), (self.pad_x, self.pad_y), self.lb_scale = fit_region(
             W, H, self.zoom, cfg.get("cx", 0.5), cfg.get("cy", 0.5), (self.in_w, self.in_h)
         )
         x0, y0, cw, ch = self.crop
         self.cropped = (cw, ch) != (W, H)
-        crop = f"videocrop left={x0} top={y0} right={W - x0 - cw} bottom={H - y0 - ch} ! " if self.cropped else ""
+        return f"videocrop left={x0} top={y0} right={W - x0 - cw} bottom={H - y0 - ch} ! " if self.cropped else ""
+
+    def npu_desc(self):
+        """appsrc -> tensor_filter(ara2) -> appsink chains, one per stream."""
+        dims = f"3:{self.in_w}:{self.in_h}:1" if self.hwc else f"{self.in_w}:{self.in_h}:3:1"  # innermost first
+        tensor_caps = f"other/tensors,num_tensors=1,format=static,dimensions={dims},types=int8,framerate=0/1"
+        return "".join(
+            f'appsrc name=src{i} is-live=true format=time caps="{tensor_caps}" ! '
+            f"tensor_filter name=nn{i} framework=ara2 model={self.a.model} latency=1 ! "
+            f"queue max-size-buffers=1 leaky=downstream ! "  # decode in its own thread; keep only the newest
+            f"appsink name=inf{i} emit-signals=true sync=false async=false max-buffers=1 drop=true "
+            for i in range(self.streams)
+        )
+
+    def wire_npu(self, p):
+        """Hook up the chains of npu_desc() in pipeline p and reset the frame bookkeeping."""
+        n = self.streams
+        self.appsrcs = [p.get_by_name(f"src{i}") for i in range(n)]
+        self.nns = [p.get_by_name(f"nn{i}") for i in range(n)]
+        self.busy = [False] * n  # stream i has a frame queued or in the NPU
+        self.pending = None  # newest preprocessed frame waiting for a free stream
+        self.pending_raw = None
+        self.seq = 0
+        self.last_seq = -1
+        self.newest_done = -1  # newest frame number the NPU has finished (on_invoke_done)
+        for i, nn in enumerate(self.nns):  # free the stream the moment its invoke returns
+            nn.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_invoke_done, i)
+        for i in range(n):
+            p.get_by_name(f"inf{i}").connect("new-sample", self.on_tensor)
+
+    def build(self, path):
+        W, H = sources.size_of(path) or self.video_size(path)
+        crop = self.fit(path, W, H)
         # fresh frames each video: the letterbox (Ultralytics grey 114) depends on the frame size.
         # streams + 3 frames: one per stream in the NPU, the waiting one, the one being written, spare
         shape = (self.in_h, self.in_w, 3) if self.hwc else (3, self.in_h, self.in_w)
-        self.ring = gstfast.Ring(self.a.streams + 3, shape, fill=self.lut[114])
+        self.ring = gstfast.Ring(self.streams + 3, shape, fill=self.lut[114])
         self.frame_wh = (W, H)
-        self.ov_wh = (W, H) if W <= DISPLAY_MAX_W else (DISPLAY_MAX_W, round(H * DISPLAY_MAX_W / W / 16) * 16)
+        mw = self.display_max_w
+        self.ov_wh = (W, H) if W <= mw else (mw, round(H * mw / W / 16) * 16)
         headless = self.headless and not self.a.out_dir
         # OpenCV splits pre-processing (cv2.LUT, 4 ms) over every core and waits for the slowest
         # part. With video on, the display branch keeps a core or two busy (blending the boxes),
@@ -187,50 +229,37 @@ class Demo:
             display = (f"t. ! queue name=dq max-size-buffers=2 leaky=downstream ! {scale}videoconvert ! "
                        f"video/x-raw,format=BGRx ! gdkpixbufoverlay name=ov ! {sink}")
         self.disp = []
-        dims = f"3:{self.in_w}:{self.in_h}:1" if self.hwc else f"{self.in_w}:{self.in_h}:3:1"  # innermost first
-        tensor_caps = f"other/tensors,num_tensors=1,format=static,dimensions={dims},types=int8,framerate=0/1"
+        # inference input: G2D scales to the aspect-correct size; letterbox + int8 (+ CHW) in on_frame()
+        g2d = (f"t. ! queue max-size-buffers=1 leaky=downstream ! {crop}imxvideoconvert_g2d ! "
+               f"video/x-raw,format=RGB,width={self.fit_w},height={self.fit_h} ! ")
+        if self.remote_sock:
+            # inference in another process (infer_worker.py, the Qt mosaic): the G2D frames go to it
+            # as DMA buffers (file descriptors, no copies); it sends the detections back
+            infer = g2d + f'unixfdsink socket-path="{self.remote_sock}" sync=false async=false '
+        else:
+            infer = g2d + "appsink name=pre emit-signals=true sync=false async=false max-buffers=1 drop=true " + self.npu_desc()
         desc = (
             # file (VPU decode) or live camera -> BGRx via G2D -> tee (sources.py)
             sources.source_head(path)
-            # inference input: G2D scales to the aspect-correct size; letterbox + int8 (+ CHW) in on_frame()
-            + f"t. ! queue max-size-buffers=1 leaky=downstream ! {crop}imxvideoconvert_g2d ! "
-            f"video/x-raw,format=RGB,width={self.fit_w},height={self.fit_h} ! "
-            "appsink name=pre emit-signals=true sync=false async=false max-buffers=1 drop=true "
-            + "".join(
-                f'appsrc name=src{i} is-live=true format=time caps="{tensor_caps}" ! '
-                f"tensor_filter name=nn{i} framework=ara2 model={self.a.model} latency=1 ! "
-                f"queue max-size-buffers=1 leaky=downstream ! "  # decode in its own thread; keep only the newest
-                f"appsink name=inf{i} emit-signals=true sync=false async=false max-buffers=1 drop=true "
-                for i in range(self.a.streams)
-            )
+            + infer
             # display (leaky: a slow screen drops frames instead of stalling decode + inference)
             + display
         )
         p = Gst.parse_launch(desc)
-        n = self.a.streams
-        self.appsrcs = [p.get_by_name(f"src{i}") for i in range(n)]
-        self.nns = [p.get_by_name(f"nn{i}") for i in range(n)]
-        self.busy = [False] * n  # stream i has a frame queued or in the NPU
-        self.pending = None  # newest preprocessed frame waiting for a free stream
-        self.seq = 0
-        self.last_seq = -1
-        self.newest_done = -1  # newest frame number the NPU has finished (on_invoke_done)
-        for i, nn in enumerate(self.nns):  # free the stream the moment its invoke returns
-            nn.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_invoke_done, i)
+        if not self.remote_sock:
+            self.wire_npu(p)
 
-        # appsrc never ends by itself: forward the file's EOS so the pipeline can finish
-        def on_event(pad, info):
-            if info.get_event().type == Gst.EventType.EOS:
-                with self.lock:
-                    self.pending = None
-                for src in self.appsrcs:
-                    src.emit("end-of-stream")
-            return Gst.PadProbeReturn.OK
+            # appsrc never ends by itself: forward the file's EOS so the pipeline can finish
+            def on_event(pad, info):
+                if info.get_event().type == Gst.EventType.EOS:
+                    with self.lock:
+                        self.pending = self.pending_raw = None
+                    for src in self.appsrcs:
+                        src.emit("end-of-stream")
+                return Gst.PadProbeReturn.OK
 
-        p.get_by_name("t").get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, on_event)
-        p.get_by_name("pre").connect("new-sample", self.on_frame)
-        for i in range(n):
-            p.get_by_name(f"inf{i}").connect("new-sample", self.on_tensor)
+            p.get_by_name("t").get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, on_event)
+            p.get_by_name("pre").connect("new-sample", self.on_frame)
         self.disp_sink = self.find_display_sink(p)
         ov = self.ov = p.get_by_name("ov")
         if ov is not None:
@@ -258,8 +287,9 @@ class Demo:
         with self.lock:
             self.dets, self.frame_wh = [], None
             self.stamps, self.lags, self.lag = {}, [], None
-        self.ov = self.disp_sink = None
-        gstfast.release_boxes()
+        old, self.ov, self.disp_sink = self.ov, None, None
+        if old is not None:
+            gstfast.release_boxes(old)  # only this video's overlay (others may be running)
         self.unfreeze()
         self.paused = False
         self.pipe = self.build(path)
@@ -457,11 +487,13 @@ class Demo:
             GLib.idle_add(self.start_next)
 
     def report(self):
+        if not hasattr(self, "name"):  # nothing played yet (a panel of the mosaic still starting)
+            return
         t = self.inf_times
         fps = (len(t) - 1) / (t[-1] - t[0]) if len(t) > 2 else 0
         dfps = self.display_fps()
         disp = "off (headless)" if self.headless else "--" if dfps is None else f"{dfps:.0f} fps"
-        print(f"  {self.name}: zoom {self.zoom or 'fit'}, streams {self.a.streams}, inference {fps:.1f} FPS, {self.inf_ms:.1f} ms/frame, NPU {self.npu_util}%, pre {self.pre_ms:.1f} ms, post {self.dec_ms:.1f} ms, stale skipped {self.skipped}, display {disp}, last frame {self.counts()}", flush=True)
+        print(f"  {self.name}: zoom {self.zoom or 'fit'}, streams {'worker process' if self.remote_sock else self.streams}, inference {fps:.1f} FPS, {self.inf_ms:.1f} ms/frame, NPU {self.npu_util}%, pre {self.pre_ms:.1f} ms, post {self.dec_ms:.1f} ms, stale skipped {self.skipped}, display {disp}, last frame {self.counts()}", flush=True)
         if self.lag:
             L = self.lag
             m = L["mean"]
@@ -496,8 +528,26 @@ class Demo:
     # ---------------- preprocessing (NEON via OpenCV) ----------------
     def on_frame(self, sink):
         s = sink.emit("pull-sample")
+        st = {"cap": s.get_buffer().pts, "inp": self.now_rt()}
+        if self.lazy_pre:
+            # every stream busy: keep the newest frame as it is and prepare it only when a stream
+            # frees (on_invoke_done), instead of preparing every frame and throwing most away
+            with self.lock:
+                if all(self.busy):
+                    self.pending_raw = (s, st)
+                    return Gst.FlowReturn.OK
+        item = self._prepare(s, st)
+        with self.lock:
+            free = [i for i, b in enumerate(self.busy) if not b]
+            if free:
+                self._push(free[0], item)
+            else:
+                self.pending = item  # replaces any older waiting frame
+        return Gst.FlowReturn.OK
+
+    def _prepare(self, s, st):
+        """Letterbox + int8 (+ CHW) a G2D frame (GstSample) into the next ring frame."""
         buf = s.get_buffer()
-        st = {"cap": buf.pts, "inp": self.now_rt()}
         t0 = time.perf_counter()
         h, w = self.fit_h, self.fit_w
         stride = (w * 3 + 3) & ~3  # GStreamer RGB rows are 4-byte aligned
@@ -521,13 +571,7 @@ class Demo:
                 frame[c, self.pad_y : self.pad_y + h, self.pad_x : self.pad_x + w] = plane
         self.pre_ms = 0.9 * self.pre_ms + 0.1 * (time.perf_counter() - t0) * 1000
         st["pre"] = self.now_rt()
-        with self.lock:
-            free = [i for i, b in enumerate(self.busy) if not b]
-            if free:
-                self._push(free[0], (frame, st))
-            else:
-                self.pending = (frame, st)  # replaces any older waiting frame
-        return Gst.FlowReturn.OK
+        return frame, st
 
     def _push(self, i, item):  # call with self.lock held
         frame, st = item
@@ -547,9 +591,22 @@ class Demo:
             st = self.stamps.get(seq)
             if st is not None:
                 st["npu"] = t
-            self.busy[i] = False
+            raw = None
             if self.pending is not None:
                 item, self.pending = self.pending, None
+                self._push(i, item)
+            elif self.pending_raw is not None:  # lazy_pre: prepare the waiting frame now
+                raw, self.pending_raw = self.pending_raw, None  # stream i stays reserved (busy)
+            else:
+                self.busy[i] = False
+        if raw is not None:
+            try:
+                item = self._prepare(*raw)
+            except Exception:
+                with self.lock:
+                    self.busy[i] = False
+                raise
+            with self.lock:
                 self._push(i, item)
         return Gst.PadProbeReturn.OK
 
@@ -567,7 +624,7 @@ class Demo:
         # can fall behind, and results then queued for up to ~70 ms before their aim points
         # were ready. The NPU still ran it, so it counts as an inference.
         with self.lock:
-            stale = seq <= self.newest_done - self.a.streams
+            stale = seq <= self.newest_done - self.streams
             if stale:
                 self.stamps.pop(seq, None)
                 self.skipped += 1

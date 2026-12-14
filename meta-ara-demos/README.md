@@ -45,11 +45,32 @@ meta-imx/meta-imx-bsp + meta-freescale (imx-gst1.0-plugin, libcamera).
 future-beets                         # full screen on the Weston display
 future-beets --windowed              # in a window
 future-beets --headless              # inference and statistics only, no video on screen
+future-beets --clips 2               # two videos side by side (--clips 4: 2x2 mosaic; --quad = --clips 4)
+future-beets --clips 2 --video 1=camera --video 2=all   # a camera next to the clips
 systemctl enable --now future-beets  # start now and at every boot
 ```
 
-Controls: Play/Pause (Space/P), Boxes (W), Headless (H), Info (I), Close (Esc/Q), and a Source
-list with all clips, single clips, any video file (Browse) and live cameras.
+Controls: Play/Pause (Space/P), Boxes (W), Headless (H), Info (I), Close (Esc/Q), Videos at once
+(1/2/4), Tab (next video for the Source list), and a Source list with all clips, single clips, any
+video file (Browse) and live cameras.
+
+**Videos at once** (in the statistics panel, keys 1/2/4, or `--clips`) shows 1 video, 2 side by
+side or 4 in a 2x2 mosaic, all sharing the Ara240. Each video plays its own source: pick the
+video under *Source list sets* (or press Tab), then all clips, a clip, a file or a camera in the
+Source list. By default every video plays all the clips, each from a different starting point. A
+camera can be in one video at a time; choosing it for another video moves it there. From the
+command line, `--video K=SOURCE` sets video K (1-4, left to right, top to bottom): `all`, a video
+file, `camera` or `cameraN` (the Nth camera found).
+
+With more than one video, each video's inference (int8 conversion, Ara240, decode) runs in a
+process of its own (`infer_worker.py`), fed with the video's G2D frames through a `unixfdsink`
+(DMA buffers, no copies): four engines in one Python process shared one interpreter lock and got
+about 11 inferences/s each, about 200 ms behind. The workers run at a lower priority (nice 10,
+`FB_WORKER_NICE`), so the videos keep playing at about 60 fps (cameras at their own rate) while
+inference takes the CPU that is left. On the i.MX95 that is about 30 inferences/s per video with
+two videos, and 13-16 per video with four (about 140 ms from frame to aim point); with four the
+CPU is the limit, not the Ara240. Two videos side by side get 16:9 panels: taller-than-wide
+panels crashed Weston's G2D renderer on this image.
 
 **Headless** turns the video display off while inference and all the statistics keep running:
 the display branch ends in a `fakesink` instead of colour conversion, box drawing, G2D scaling
@@ -105,14 +126,12 @@ Services (all installed, none enabled):
 * `bacnet-mcp`: MCP server for the agent (port 8081).
 * `bacnet-backend`: dashboard and agent (port 8080).
 * `bacnet-capture` (package `future-agentic-nms-capture`): live capture into `pcap_files/` with
-  Wireshark's dumpcap, a new file every minute. Settings are in `/etc/default/bacnet-capture`.
-  The AI agent can start and stop it, on any interface ("Start capturing data on eth1"),
-  and list the interfaces ("Which network interfaces are active?").
+  Wireshark's dumpcap, a new file every 5 minutes. Settings are in `/etc/default/bacnet-capture`.
 
 To have the image start the demo at boot, add `SYSTEMD_AUTO_ENABLE:future-agentic-nms = "enable"`
 to `conf/local.conf` (the setup above is still needed once).
 
-The application files in `recipes-demos/future-agentic-nms/files/app` are commit `4041350` of
+The application files in `recipes-demos/future-agentic-nms/files/app` are commit `41b76e1` of
 github.com/drgunn1/dm-agentic-ai-network-management (branch `bacnet-demo-improvements`). To update
 them, replace that folder with `git archive` of a newer commit (without `tests/`).
 

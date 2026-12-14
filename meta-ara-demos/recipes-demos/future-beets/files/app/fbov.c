@@ -1,7 +1,8 @@
 /* fbov.c: draw the detection boxes, aim-point crosshairs and labels for gdkpixbufoverlay in C.
  *
  * weed_demo.py hands each new set of boxes to fbov_submit() (a copy, microseconds); a C thread
- * draws them and gives the image to the element. Neither step runs Python or needs the GIL:
+ * (one per overlay element) draws them and gives the image to the element. Neither step runs
+ * Python or needs the GIL:
  *  - drawing with pycairo made a few hundred Python calls per update, and each one had to win the
  *    GIL back from the thread that decodes results: that added 20-40 ms to every aim point;
  *  - setting the element's image waits while the element blends the current frame (several ms),
@@ -169,88 +170,124 @@ static int fbov_draw(void *element, const float *dets, int n, int W, int H, doub
     return iw * ih;
 }
 
-/* ---- the drawing thread: always draws the newest boxes submitted, older ones are dropped ---- */
-static GMutex mu;
-static GCond cond, done;
-static int busy;       /* the thread is drawing a job */
-static GThread *thread;
-static void *job_el;   /* element of the waiting job (a reference is held) */
-static float *job;     /* its boxes */
-static int job_n, job_cap, job_W, job_H, job_labels, job_waiting;
-static double job_sc;
+/* ---- drawing threads: one per overlay element (up to MAXEL videos at once, e.g. the 2x2 mosaic).
+ * Each draws the newest boxes submitted for its element; older ones are dropped. Separate threads,
+ * because setting an element's image waits while that element blends a frame: one shared thread
+ * would hold every other video's boxes back meanwhile. ---- */
+#define MAXEL 8
+typedef struct {
+    void *el;          /* the element (a reference is held); NULL: slot free */
+    float *job;        /* boxes of the waiting job */
+    int n, cap, W, H, labels, waiting, busy;
+    double sc;
+    GCond cond;
+    GThread *thread;
+} Slot;
 
-static gpointer worker(gpointer unused)
+static GMutex mu;
+static GCond done;
+static Slot slots[MAXEL];
+
+static gpointer worker(gpointer arg)
 {
+    Slot *s = arg;
     float *d = NULL;
     int cap = 0;
-    (void)unused;
     for (;;) {
         g_mutex_lock(&mu);
-        while (!job_waiting)
-            g_cond_wait(&cond, &mu);
-        job_waiting = 0;
-        busy = 1;
-        void *el = job_el ? g_object_ref(job_el) : NULL;
-        int n = job_n, W = job_W, H = job_H, labels = job_labels;
-        double sc = job_sc;
+        while (!s->waiting)
+            g_cond_wait(&s->cond, &mu);
+        s->waiting = 0;
+        s->busy = 1;
+        void *el = s->el ? g_object_ref(s->el) : NULL;
+        int n = s->n, W = s->W, H = s->H, labels = s->labels;
+        double sc = s->sc;
         if (n > cap) {
             cap = n;
             d = g_realloc(d, sizeof(float) * NF * cap);
         }
         if (n > 0)
-            memcpy(d, job, sizeof(float) * NF * n);
+            memcpy(d, s->job, sizeof(float) * NF * n);
         g_mutex_unlock(&mu);
         if (el) {
             fbov_draw(el, d, n, W, H, sc, labels);
             g_object_unref(el);
         }
         g_mutex_lock(&mu);
-        busy = 0;
+        s->busy = 0;
         g_cond_broadcast(&done);
         g_mutex_unlock(&mu);
     }
     return NULL;
 }
 
+/* the element's slot, or a free one for it (call with mu held); NULL when all are taken */
+static Slot *slot_for(void *element)
+{
+    Slot *free_slot = NULL;
+    for (int i = 0; i < MAXEL; i++) {
+        if (slots[i].el == element)
+            return &slots[i];
+        if (!slots[i].el && !free_slot)
+            free_slot = &slots[i];
+    }
+    if (free_slot) {
+        free_slot->el = g_object_ref(element);
+        if (!free_slot->thread) {
+            g_cond_init(&free_slot->cond);
+            free_slot->thread = g_thread_new("fbov", worker, free_slot);
+        }
+    }
+    return free_slot;
+}
+
 /* Queue boxes for the element (see fbov_draw for the arguments); returns at once. */
 void fbov_submit(void *element, const float *dets, int n, int W, int H, double sc, int labels)
 {
     g_mutex_lock(&mu);
-    if (!thread)
-        thread = g_thread_new("fbov", worker, NULL);
-    if (job_el != element) {
-        if (job_el)
-            g_object_unref(job_el);
-        job_el = g_object_ref(element);
+    Slot *s = slot_for(element);
+    if (s) {
+        if (n > s->cap) {
+            s->cap = n;
+            s->job = g_realloc(s->job, sizeof(float) * NF * s->cap);
+        }
+        if (n > 0)
+            memcpy(s->job, dets, sizeof(float) * NF * n);
+        s->n = n; s->W = W; s->H = H; s->sc = sc; s->labels = labels;
+        s->waiting = 1;
+        g_cond_signal(&s->cond);
     }
-    if (n > job_cap) {
-        job_cap = n;
-        job = g_realloc(job, sizeof(float) * NF * job_cap);
-    }
-    if (n > 0)
-        memcpy(job, dets, sizeof(float) * NF * n);
-    job_n = n; job_W = W; job_H = H; job_sc = sc; job_labels = labels;
-    job_waiting = 1;
-    g_cond_signal(&cond);
     g_mutex_unlock(&mu);
 }
 
-/* Wait until the boxes submitted so far are on the element (a paused frame is about to be redrawn). */
+/* Wait until the boxes submitted so far are on their elements (a paused frame is about to be redrawn). */
 void fbov_wait(void)
 {
     g_mutex_lock(&mu);
-    while (job_waiting || busy)
+    for (;;) {
+        int pending = 0;
+        for (int i = 0; i < MAXEL; i++)
+            pending |= slots[i].waiting || slots[i].busy;
+        if (!pending)
+            break;
         g_cond_wait(&done, &mu);
+    }
     g_mutex_unlock(&mu);
 }
 
-/* Forget the element (its pipeline is being shut down): drop the reference and any waiting job. */
-void fbov_release(void)
+/* Forget an element (its pipeline is being shut down), or all of them when element is NULL: drop
+ * the reference and any waiting job. A job being drawn holds its own reference until it is done. */
+void fbov_release(void *element)
 {
     g_mutex_lock(&mu);
-    if (job_el)
-        g_object_unref(job_el);
-    job_el = NULL;
-    job_waiting = 0;
+    for (int i = 0; i < MAXEL; i++) {
+        Slot *s = &slots[i];
+        if (s->el && (!element || s->el == element)) {
+            g_object_unref(s->el);
+            s->el = NULL;
+            s->waiting = 0;
+        }
+    }
+    g_cond_broadcast(&done);
     g_mutex_unlock(&mu);
 }

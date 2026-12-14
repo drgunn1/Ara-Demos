@@ -38,7 +38,7 @@ do_compile() {
 do_install() {
     install -d ${D}${APPDIR}/assets
 
-    for f in weed_demo_qt.py weed_demo.py decode.py sources.py gstfast.py video_scales.json; do
+    for f in weed_demo_qt.py weed_demo.py infer_worker.py decode.py sources.py gstfast.py video_scales.json; do
         install -m 0644 ${S}/app/$f ${D}${APPDIR}/
     done
     install -m 0755 ${S}/app/run_demo_qt.sh ${S}/app/run_demo.sh ${D}${APPDIR}/
@@ -91,6 +91,7 @@ RDEPENDS:${PN} = " \
     gstreamer1.0-plugins-good-multifile \
     gstreamer1.0-plugins-good-video4linux2 \
     gstreamer1.0-plugins-good-videocrop \
+    gstreamer1.0-plugins-bad-unixfd \
     gstreamer1.0-plugins-bad-videoparsersbad \
     gstreamer1.0-plugins-bad-waylandsink \
     imx-gst1.0-plugin \

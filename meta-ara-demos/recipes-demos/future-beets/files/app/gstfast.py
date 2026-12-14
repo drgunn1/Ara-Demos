@@ -212,6 +212,8 @@ try:
     _fbov.fbov_submit.argtypes = [C.c_void_p, C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_double, C.c_int]
     _fbov.fbov_submit.restype = None
     _fbov.fbov_wait.restype = None
+    _fbov.fbov_release.argtypes = [C.c_void_p]
+    _fbov.fbov_release.restype = None
 except OSError:
     _fbov = None
 HAVE_FBOV = _fbov is not None
@@ -219,8 +221,9 @@ HAVE_FBOV = _fbov is not None
 
 def draw_boxes(element, dets, W, H, scale, labels=True):
     """Queue detections (float32 [n, 8]: x1 y1 x2 y2 score class kx ky, in pixels of a W x H
-    frame) for gdkpixbufoverlay's image, scaled by `scale`. Returns at once: a C thread draws the
-    newest boxes and sets the image. False when libfbov.so isn't there."""
+    frame) for gdkpixbufoverlay's image, scaled by `scale`. Returns at once: a C thread (one per
+    element, so several videos can have boxes) draws the newest boxes and sets the image. False
+    when libfbov.so isn't there."""
     if _fbov is None:
         return False
     d = np.ascontiguousarray(dets, np.float32).reshape(-1, 8)
@@ -234,10 +237,10 @@ def wait_boxes():
         _fbov.fbov_wait()
 
 
-def release_boxes():
-    """Before the overlay element goes away: the C thread drops its reference to it."""
+def release_boxes(element=None):
+    """Before an overlay element goes away: its C thread drops its reference to it (None: all)."""
     if _fbov is not None:
-        _fbov.fbov_release()
+        _fbov.fbov_release(gobject_ptr(element) if element is not None else None)
 
 
 def frames_rendered(sink):
