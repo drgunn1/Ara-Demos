@@ -8,7 +8,7 @@ embedded in the Qt window."
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r1"
+PR = "r2"
 
 # The application (see LICENSE.txt). The model is its own recipe (future-depth-model),
 # so a code update doesn't download it again.
