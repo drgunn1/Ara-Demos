@@ -1,0 +1,26 @@
+{
+  "id": "future-snow-finder",
+  "title": "Snow Finder",
+  "short_title": "Snow Finder",
+  "summary": "AI ski guide: the top 5 ski resorts for fresh snow worldwide, and a report on any ski hill, with Qwen2.5-7B on the Ara240.",
+  "details": "A Qt app with live snow conditions at about 155 ski resorts around the world (Open-Meteo weather models, so it needs internet). The left side ranks the five resorts with the most new snow in the last 24 hours (or forecast for the next 48), for the world or one region. On the right, an AI agent, Qwen2.5-7B-Instruct running on the NXP Ara240, answers questions such as 'how's Zermatt?' or 'Whistler or Vail?' with a resort report and a short verdict. Close it with Esc to come back here.",
+  "aliases": ["snow finder", "ski", "skiing", "ski resorts", "ski conditions", "ski report", "powder", "snow report"],
+  "main_package": "future-snow-finder",
+  "packages": ["future-snow-finder"],
+  "kind": "gui",
+  "service": "future-snow-finder.service",
+  "command": ["/usr/bin/future-snow-finder"],
+  "environment": {
+    "XDG_RUNTIME_DIR": "/run/user/0",
+    "WAYLAND_DISPLAY": "wayland-0",
+    "QT_QPA_PLATFORM": "wayland"
+  },
+  "default_args": [],
+  "options": {"windowed": ["--windowed"]},
+  "option_words": {"windowed": ["window", "in a window"]},
+  "process_match": "python3 /opt/ara-demos/future-snow-finder/[s]now_finder.py",
+  "load_seconds": 4,
+  "ready_log": "^\\[snow\\] ready",
+  "load_steps": [[0, "Starting Snow Finder…"], [2, "Checking the snow at ski resorts around the world…"]],
+  "order": 30
+}

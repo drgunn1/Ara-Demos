@@ -15,6 +15,7 @@ BSP imx-yocto-bsp 6.18.37-2.1.0, Yocto "wrynose", DISTRO fsl-imx-xwayland).
 | `future-depth-model` | `future-depth-model` | its Ara240 model (140 MB) |
 | `future-agentic-nms` | `future-agentic-nms`, `future-agentic-nms-capture` | "Future/NXP Agentic AI Network Monitoring System": BACnet anomaly detection with a web dashboard and an AI agent (Qwen2.5-7B on the Ara240) |
 | `future-demo-agent` | `future-demo-agent` | "Ara240 Demo Agent": the AI front end (Qwen2.5-7B on the Ara240) that lists the demos, checks them for updates and runs them; see [Ara240 Demo Agent](#ara240-demo-agent) |
+| `future-snow-finder` | `future-snow-finder` | "Snow Finder": AI ski guide (Qwen2.5-7B on the Ara240) with the top 5 resorts for fresh snow worldwide and a report on any ski hill; see [Snow Finder](#snow-finder) |
 | `ara-demos-update` | `ara-demos-update` | the boards' update feed (apt source + signing key) and the `ara-demos-update` command; see [Updates](#updates) |
 
 The model and the clips are their own recipes so that an update of the app downloads only the app.
@@ -39,6 +40,7 @@ IMAGE_INSTALL:append = " future-beets"
 IMAGE_INSTALL:append = " future-depth"
 IMAGE_INSTALL:append = " future-agentic-nms"
 IMAGE_INSTALL:append = " future-demo-agent"
+IMAGE_INSTALL:append = " future-snow-finder"
 ```
 
 and build the image as usual (or just the package: `bitbake future-beets`).
@@ -322,6 +324,47 @@ To install it without starting it at boot, add `SYSTEMD_AUTO_ENABLE:future-demo-
 Tests (on a PC, no board needed: a fake connector, systemd and update feed):
 `cd recipes-demos/future-demo-agent/tests && python3 -m unittest -v test_agent`. With PySide6
 installed, `python3 gui_preview.py` shows the window with a fake board and model.
+
+## Snow Finder
+
+`future-snow-finder` installs "Snow Finder" to `/opt/ara-demos/future-snow-finder/`, plus
+`/usr/bin/future-snow-finder`, a systemd unit `future-snow-finder.service` (installed, not enabled)
+and a manifest in `/usr/share/ara-demos/demos.d`, so the Demo Agent lists it and starts it
+("run Snow Finder", "start the ski demo").
+
+* **Left:** the five ski resorts with the most new snow in the last 24 hours (or forecast for the
+  next 48), for the world, North America, Europe, Asia or the Southern Hemisphere. Only resorts in
+  their usual ski season are ranked (glaciers such as Zermatt and Hintertux all year). It is
+  refreshed every hour (`SNOW_REFRESH_MIN`); **Report** asks the agent about that resort.
+* **Right:** the agent, Qwen2.5-7B-Instruct on the Ara240 through the eIQ AAF Connector (the same
+  model as the other agent demos, loaded the same way). Ask about any ski hill: "how's Zermatt?",
+  "Whistler or Vail?", "best snow in Japan?", "where will it snow next?". The report card shows
+  fresh snow (24 h / 72 h / 7 days), snow depth, the weather now at the base and summit, freezing
+  level and the next four days; the model adds a one- or two-sentence verdict.
+
+As in the Demo Agent, clear questions are routed to a tool without asking the model, and numbers
+are shown from the data, never from the model's text (at about 4 tokens/s the model only writes the
+verdict). Without the model, the board and the reports still work.
+
+```sh
+future-snow-finder                  # full screen on the Weston display
+future-snow-finder --windowed       # in a window
+future-snow-finder --top europe     # the top 5 in a terminal (no model needed)
+future-snow-finder --cli            # chat in a terminal, e.g. over SSH
+```
+
+**Data.** Snow comes from [Open-Meteo](https://open-meteo.com) (free, no key, needs internet):
+weather-model snowfall and snow depth at each resort's upper-mid elevation (Open-Meteo picks the
+best model for each place, e.g. HRRR, ICON-D2, AROME, JMA), not the resorts' own snow reports. The
+155 resorts are in `resorts.json` (name, aliases, coordinates, base and summit elevation); add more
+in `/etc/future-snow-finder/resorts.json`. A resort not in the list is looked up by name with
+Open-Meteo's geocoding, and its card says so. Open-Meteo's free service is for non-commercial use
+and allows 10,000 calls a day per internet address; a refresh is about 155 calls. Settings:
+`/etc/default/future-snow-finder` (units, refresh, connector).
+
+Tests run on a PC with a fake connector and a fake Open-Meteo:
+`python3 -m unittest discover -s recipes-demos/future-snow-finder/tests`, and
+`QT_QPA_PLATFORM=offscreen python3 tests/gui_preview.py out.png` (needs PySide6) saves the window.
 
 ## Updates
 

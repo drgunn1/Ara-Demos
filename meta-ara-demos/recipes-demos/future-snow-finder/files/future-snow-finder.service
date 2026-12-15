@@ -1,0 +1,22 @@
+# Snow Finder on the Weston display. It doesn't wait for the AI model: the snow board works at once
+# and the header shows Qwen2.5-7B loading onto the Ara240 (the app asks the eIQ AAF Connector for it).
+[Unit]
+Description=Snow Finder (ski snow conditions with Qwen2.5-7B on the NXP Ara240)
+After=weston.service network-online.target
+Requires=weston.service
+Wants=ara2-proxy.service eiq-aaf-connector.service network-online.target
+
+[Service]
+Type=simple
+Environment=XDG_RUNTIME_DIR=/run/user/0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=QT_QPA_PLATFORM=wayland
+EnvironmentFile=-/etc/default/future-snow-finder
+# give Weston a moment to create its socket after a cold boot
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/user/0/wayland-0 ] && exit 0; sleep 0.2; done; exit 1'
+ExecStart=/usr/bin/future-snow-finder
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target

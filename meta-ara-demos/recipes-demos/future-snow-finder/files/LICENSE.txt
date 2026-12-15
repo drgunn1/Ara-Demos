@@ -1,0 +1,19 @@
+Snow Finder - i.MX95 + NXP Ara240 AI agent demo
+===============================================
+
+Application (package future-snow-finder)
+   snow_finder.py, agent.py, gui.py, snow.py, llm_client.py, resorts.json,
+   the future-snow-finder launcher, its systemd unit, default settings and
+   its Demo Agent manifest.
+   Proprietary. All rights reserved by the owner of this layer.
+
+   assets/future_electronics_logo.svg is a trademark of Future Electronics and
+   is included only for this demonstration.
+
+Snow and weather data are fetched at run time from Open-Meteo.com (CC BY 4.0;
+free for non-commercial use, see https://open-meteo.com/en/terms). A commercial
+deployment needs an Open-Meteo API subscription.
+
+The AI model it talks to (Qwen2.5-7B-Instruct compiled for the Ara240, downloaded
+on the board from nxp/Qwen2.5-7B-Instruct-Ara240) is not part of this package and
+has its own licence (Apache-2.0 for Qwen2.5-7B-Instruct).

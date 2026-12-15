@@ -1,0 +1,15 @@
+#!/bin/sh
+# Snow Finder: where is the best fresh snow for skiing? AI agent demo (Qwen2.5-7B on the NXP Ara240).
+# Options are passed through:
+#   future-snow-finder              full screen on the Weston display
+#   future-snow-finder --windowed   in a window
+#   future-snow-finder --cli        text chat in this terminal (e.g. over SSH)
+#   future-snow-finder --top        print the top 5 for fresh snow and exit
+case " $* " in
+    *" --cli "*|*" --ask "*|*" --top"*|*" -h "*|*" --help "*) ;;
+    *) export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/0} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0} \
+              QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-wayland} ;;
+esac
+[ -r /etc/default/future-snow-finder ] && { set -a; . /etc/default/future-snow-finder; set +a; }
+export PYTHONUNBUFFERED=1
+exec python3 /opt/ara-demos/future-snow-finder/snow_finder.py "$@"
