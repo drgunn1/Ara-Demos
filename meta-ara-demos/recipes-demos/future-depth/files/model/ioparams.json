@@ -1,0 +1,83 @@
+{
+    "inputs": {
+        "input_list": [
+            {
+                "aspect_resize": false,
+                "aspect_resize_scale": 0.0,
+                "bgr2rgb": false,
+                "blob_id": 0,
+                "blob_name": "input",
+                "bpp": 1,
+                "center_crop": false,
+                "inputOffset": -127,
+                "inputQn": 1.0000001192092896,
+                "interpolation": 1,
+                "isSigned": true,
+                "layer_id": 0,
+                "layout": "CHW",
+                "maxBatchSize": 1,
+                "mean": [
+                    127.5,
+                    127.5,
+                    127.5
+                ],
+                "mirror": false,
+                "name": "input",
+                "outputScale": 1.0,
+                "scale": [
+                    0.00392156862745098,
+                    0.00392156862745098,
+                    0.00392156862745098
+                ],
+                "size": [
+                    1,
+                    288,
+                    512,
+                    3
+                ],
+                "src_graph_name": "input",
+                "type": "Input"
+            }
+        ],
+        "num_inputs": 1
+    },
+    "is_dynamic_input": false,
+    "network_type": "raw",
+    "outputs": {
+        "num_outputs": 1,
+        "output_list": [
+            {
+                "blob_id": 1170,
+                "blob_name": "depth",
+                "bpp": 1,
+                "fused_parent_id": 1021,
+                "fused_parent_name": "depth",
+                "fused_parent_type": "Reshape",
+                "has_nms_parent": false,
+                "isOutputFloat": false,
+                "isSigned": true,
+                "isStructFormat": false,
+                "layer_id": 1088,
+                "layer_output_type": "raw",
+                "layout": "",
+                "maxBatchSize": 1,
+                "max_dynamic_id": 1,
+                "name": "depth",
+                "num_classes": 1,
+                "offset": -127,
+                "outputQn": 0.038913242518901825,
+                "outputScale": 0.038913242518901825,
+                "output_buffer_size": 36864,
+                "size": [
+                    1,
+                    1,
+                    144,
+                    256
+                ],
+                "src_graph_name": "depth",
+                "type": "Reshape"
+            }
+        ]
+    },
+    "qmode": 9
+}

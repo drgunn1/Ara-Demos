@@ -10,10 +10,13 @@ It
   2. compares each package's contents with the version already in the feed; a package whose
      contents changed but whose version didn't gets its recipe's PR raised (r0 -> r1 ...) and is
      built again, so boards see it as newer (commit those PR changes with your other changes),
-  3. writes a signed apt repository (Packages, Release, InRelease) with the newest version of each
-     package, a NEWS file (your -m text, newest first) and manifest.json (contents of each package),
-  4. uploads the changed files to the GitHub release "apt-feed" of drgunn1/ara-demos, which boards
-     read through /etc/apt/sources.list.d/ara-demos.sources (package ara-demos-update).
+  3. writes a signed apt repository (Packages, Release, InRelease) with every version of each
+     package published so far, a NEWS file (your -m text, newest first) and manifest.json (the
+     newest version of each package and its contents),
+  4. uploads the new packages and the index to the GitHub release "apt-feed" of
+     drgunn1/ara-demos, which boards read through /etc/apt/sources.list.d/ara-demos.sources
+     (package ara-demos-update). Older versions stay in the release: boards install the newest,
+     and one can go back with  apt-get install <package>=<version>.
 
 Options:
   --local DIR     write the feed to DIR only, don't upload (e.g. to test with --serve)
@@ -243,11 +246,17 @@ def main():
         dst = os.path.join(out_dir, c["file"])
         if not os.path.exists(dst):
             shutil.copy2(c["path"], dst)
-    for f in glob.glob(os.path.join(out_dir, "*.deb")):  # older versions
-        if os.path.basename(f) not in {c["file"] for c in current.values()}:
-            os.remove(f)
     pk = out(["dpkg-scanpackages", "-m", ".", "/dev/null"], cwd=out_dir)
     pk = re.sub(r"^Filename: \./", "Filename: ", pk, flags=re.M)  # flat: release assets have no folders
+    if not a.local:
+        # older versions stay in the GitHub release: keep their entries from the feed's index (the
+        # temporary folder holds only the current packages). With --local they are in the folder.
+        have_now = remote_assets() or set()
+        mine = set(re.findall(r"^Filename: (.+)$", pk, flags=re.M))
+        for st in (remote_file("Packages") or b"").decode().split("\n\n"):
+            fn = re.search(r"^Filename: (.+)$", st, flags=re.M)
+            if fn and fn.group(1) not in mine and fn.group(1) in have_now:
+                pk = pk.rstrip("\n") + "\n\n" + st.strip("\n") + "\n"
     open(os.path.join(out_dir, "Packages"), "w").write(pk)
     with gzip.open(os.path.join(out_dir, "Packages.gz"), "wt") as f:
         f.write(pk)
@@ -289,10 +298,6 @@ def main():
         gh("release", "upload", TAG, "--clobber", *debs)
         gh("release", "upload", TAG, "--clobber", *index)
         gh("release", "upload", TAG, "--clobber", os.path.join(out_dir, "InRelease"))
-        keep = {c["file"] for c in current.values()}
-        for name in sorted(have):
-            if name.endswith(".deb") and name not in keep:
-                gh("release", "delete-asset", TAG, name, "-y")
         print("Published. Boards see the update at their next check (or Info > Check for updates).")
     if raised:
         print("Remember to commit the raised PR in: " + ", ".join(raised))

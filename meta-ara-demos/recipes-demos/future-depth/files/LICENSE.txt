@@ -1,0 +1,24 @@
+Future Depth - i.MX95 + NXP Ara240 monocular depth demo (Meta DINOv3)
+========================================================================
+
+This package has two parts with different licences.
+
+1. Application (package future-depth)
+   future_depth_qt.py, depth_engine.py, sources.py, gstfast.py, run_demo_qt.sh,
+   future-depth launcher and systemd unit.
+   Proprietary. All rights reserved by the owner of this layer.
+
+   assets/future_electronics_logo.svg is a trademark of Future Electronics and
+   is included only for this demonstration.
+
+2. Model (package future-depth-model)
+   model512hwc/: Meta DINOv3 ViT-B/16 (facebook/dinov3-vitb16-pretrain-lvd1689m,
+   unchanged, frozen) with a DPT depth head trained on NYU Depth v2, compiled
+   together for the NXP Ara240 with the Ara SDK r3.0 (512x288 interleaved RGB
+   input, int8).
+   - DINOv3 weights: Meta Platforms, Inc., DINOv3 License
+     (https://ai.meta.com/resources/models-and-libraries/dinov3-license/).
+     Read its terms before distributing this package or using it in a product.
+   - Depth head training data: NYU Depth v2, N. Silberman, D. Hoiem, P. Kohli,
+     R. Fergus, "Indoor Segmentation and Support Inference from RGBD Images",
+     ECCV 2012 (https://cs.nyu.edu/~fergus/datasets/nyu_depth_v2.html).

@@ -8,7 +8,7 @@ Neutron NPU instead."
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r1"
+PR = "r2"
 
 # The application (see LICENSE.txt). The model and the video clips are their own recipes
 # (future-beets-model, future-beets-videos), so a code update doesn't download them again.

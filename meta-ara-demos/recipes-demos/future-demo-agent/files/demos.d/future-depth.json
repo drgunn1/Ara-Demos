@@ -1,0 +1,58 @@
+{
+  "id": "future-depth",
+  "title": "Future Depth",
+  "short_title": "Future Depth",
+  "summary": "Monocular depth: Meta DINOv3 ViT-B/16 on the Ara240 estimates the distance of everything a single camera sees.",
+  "details": "A Qt app that shows a camera picture next to a live depth map. Meta DINOv3 ViT-B/16 with a DPT depth head trained on NYU Depth v2 (int8, 512x288) runs on the NXP Ara240 at about 14 frames per second; the stats panel shows the distance at the centre of the picture and the nearest object. It is trained on indoor scenes, so it works best indoors, up to about 10 m. Sources: USB webcams (a Logitech BRIO by default), a MIPI OS08A20 or video files. Close it with Esc or Q to come back here.",
+  "aliases": [
+    "depth",
+    "distance",
+    "range",
+    "3d",
+    "dino",
+    "dinov3",
+    "monocular",
+    "depth map",
+    "how far",
+    "vision",
+    "camera",
+    "future depth"
+  ],
+  "main_package": "future-depth",
+  "packages": [
+    "future-depth",
+    "future-depth-model"
+  ],
+  "kind": "gui",
+  "service": "future-depth.service",
+  "command": [
+    "/usr/bin/future-depth"
+  ],
+  "environment": {
+    "XDG_RUNTIME_DIR": "/run/user/0",
+    "WAYLAND_DISPLAY": "wayland-0",
+    "QT_QPA_PLATFORM": "wayland"
+  },
+  "default_args": [],
+  "options": {
+    "windowed": [
+      "--windowed"
+    ],
+    "headless": [
+      "--headless"
+    ]
+  },
+  "option_words": {
+    "windowed": [
+      "window",
+      "in a window"
+    ],
+    "headless": [
+      "no video",
+      "without video",
+      "benchmark"
+    ]
+  },
+  "process_match": "python3 [f]uture_depth_qt",
+  "order": 15
+}

@@ -11,6 +11,8 @@ BSP imx-yocto-bsp 6.18.37-2.1.0, Yocto "wrynose", DISTRO fsl-imx-xwayland).
 | `future-beets-model` | `future-beets-model` | its Ara240 model (17.6 MB) |
 | `future-beets-neutron-model` | `future-beets-neutron-model` | the same model for the i.MX95's eIQ Neutron NPU (10 MB), for `future-beets --neutron` |
 | `future-beets-videos` | `future-beets-videos` | its video clips (58 MB) |
+| `future-depth` | `future-depth` | "Future Depth": Qt demo that shows a camera next to a live depth map (Meta DINOv3 on the Ara240) |
+| `future-depth-model` | `future-depth-model` | its Ara240 model (140 MB) |
 | `future-agentic-nms` | `future-agentic-nms`, `future-agentic-nms-capture` | "Future/NXP Agentic AI Network Monitoring System": BACnet anomaly detection with a web dashboard and an AI agent (Qwen2.5-7B on the Ara240) |
 | `future-demo-agent` | `future-demo-agent` | "Ara240 Demo Agent": the AI front end (Qwen2.5-7B on the Ara240) that lists the demos, checks them for updates and runs them; see [Ara240 Demo Agent](#ara240-demo-agent) |
 | `ara-demos-update` | `ara-demos-update` | the boards' update feed (apt source + signing key) and the `ara-demos-update` command; see [Updates](#updates) |
@@ -18,7 +20,9 @@ BSP imx-yocto-bsp 6.18.37-2.1.0, Yocto "wrynose", DISTRO fsl-imx-xwayland).
 The model and the clips are their own recipes so that an update of the app downloads only the app.
 
 `future-beets` installs to `/opt/ara-demos/future-beets/`, plus `/usr/bin/future-beets` and a
-systemd unit `future-beets.service` (installed, not enabled).
+systemd unit `future-beets.service` (installed, not enabled). `future-depth` does the same under
+`/opt/ara-demos/future-depth/`, `/usr/bin/future-depth` and `future-depth.service`; the two
+services conflict, so starting one stops the other.
 
 ## Adding the layer
 
@@ -32,6 +36,7 @@ Then in `conf/local.conf`:
 
 ```
 IMAGE_INSTALL:append = " future-beets"
+IMAGE_INSTALL:append = " future-depth"
 IMAGE_INSTALL:append = " future-agentic-nms"
 IMAGE_INSTALL:append = " future-demo-agent"
 ```
@@ -134,6 +139,66 @@ Measured on the FRDM-IMX95-PRO (frame → aim point, video at 60 fps):
 Detection quality on 60 PhenoBench validation images (confidence 0.55, IoU 0.5): sugar beet
 precision 0.90 / recall 0.91 and weed 0.81 / 0.70 on Neutron, against 0.90 / 0.91 and 0.78 / 0.74
 for the float model.
+
+## Future Depth
+
+A Qt (PySide6) app for monocular depth: one ordinary camera, and the distance of everything in
+the picture. The camera picture and a colour depth map are shown side by side, with the distance
+at the centre of the picture and to the nearest object in the stats panel.
+
+```sh
+future-depth                         # full screen on the Weston display
+future-depth --windowed              # in a window
+future-depth --headless              # inference and statistics only, no video on screen
+future-depth --camera C270           # start on the camera whose name contains this (default: BRIO)
+systemctl enable --now future-depth  # start now and at every boot
+```
+
+Keys: Space or P pause, R depth range (auto, 2 m, 5 m, 10 m), C colours (Inferno, Turbo, grey),
+H headless, I information, Esc or Q close. Sources: USB webcams, the MIPI OS08A20 and video files
+(`run_demo_qt.sh` adds `videos/*.mp4` when there is one). With no camera named it starts on a
+camera that sends uncompressed video, so the CPU does not decode JPEG.
+
+### Future Depth: model and timing
+
+The model (`future-depth-model`, `model512hwc/`) is Meta's DINOv3 ViT-B/16
+(`facebook/dinov3-vitb16-pretrain-lvd1689m`, frozen, unchanged weights) with a DPT depth head
+(about 3 M parameters) trained for 12 epochs on NYU Depth v2 (indoor scenes, 0-10 m) at 512x288,
+then compiled together for the Ara240 with an interleaved-RGB (HWC) input.
+
+Three changes make it compile and quantise well:
+
+* **RoPE as matrix products.** The Ara converter pattern-matches DINOv3's rotary position
+  embedding into an operator that leaves a cycle in its graph. `rotate_half` is written as a
+  multiplication by a fixed +/-1 matrix (identical results).
+* **Constant register tokens.** DINOv3's CLS and four register tokens carry activations of up to
+  about 14,000 from block 3 on, while the image tokens stay below about 260. One int8 scale per
+  tensor cannot hold both, and the first int8 build gave noise. The extra tokens change very little
+  from picture to picture and reach the image tokens only through attention, so their keys and
+  values in each layer are replaced by constants (averaged over 256 training images) and only the
+  576 image tokens run on the NPU. In float this costs little: abs_rel 0.104 -> 0.106 on NYU.
+* **Int8-aware head.** The depth head was then fine-tuned for one more epoch on a simulated int8
+  version of the network (every activation fake-quantised to 8 bits per tensor, with ranges
+  measured like the Ara quantizer's; `qat.py` in the training project), so it learns to cope with
+  the backbone's int8 noise. The backbone itself is unchanged.
+
+`depth_lut.json` beside `ioparams.json` maps each of the 256 int8 output levels to metres, fitted
+on NYU images. `model.dvm` is stored as `model.dvm.00` and `model.dvm.01` (it is over GitHub's
+100 MB file limit) and joined by the recipe.
+
+Accuracy on 100 NYU Depth v2 validation images (abs_rel: mean relative error; d1: share of pixels
+within 25% of the true depth):
+
+| | abs_rel | RMSE | d1 |
+|---|---|---|---|
+| Float (PyTorch) | 0.105 | 0.39 m | 0.90 |
+| Int8 on the Ara240, before the int8-aware head | 0.211 | 0.60 m | 0.69 |
+| Int8 on the Ara240, as shipped (with `depth_lut.json`) | 0.13-0.14 | 0.47 m | 0.84-0.86 |
+
+The model was trained on indoor scenes and is most accurate indoors, up to about 10 m.
+
+Measured on the FRDM-IMX95-PRO: about 71 ms per inference (14 depth maps per second, NPU at
+about 95%); capture to depth map about 145 ms with a Logitech BRIO at 1024x576 uncompressed, 30 fps.
 
 ## Future/NXP Agentic AI Network Monitoring System
 
@@ -274,7 +339,10 @@ scripts/publish-feed.py -m "What changed, in a sentence or two"
 
 It builds the layer's recipes, finds the packages whose contents changed, raises those recipes'
 `PR` (r0 -> r1 ...) so boards see a newer version, writes and signs the feed, shows what it will
-upload and uploads it after you confirm. Commit the `PR` changes with your other changes. The
+upload and uploads it after you confirm. Commit the `PR` changes with your other changes. Each publish
+adds to the release: older package versions stay in it and in the feed index, boards install the
+newest, and a board can go back with `apt-get install <package>=<version>` (for example
+`apt-get install future-beets=1.0-r1`; `apt-cache policy <package>` lists the versions). The
 message goes into the feed's `NEWS`, which boards show as "What's new".
 
 * `--local DIR --serve 8765`: write the feed to a folder and serve it on the LAN instead (for
@@ -288,6 +356,10 @@ message goes into the feed's `NEWS`, which boards show as "What's new".
 
 * USB UVC webcams work as they are (MJPEG is decoded in software: the i.MX95 hardware JPEG
   decoder scrambles UVC MJPEG from some webcams).
+* USB 3 cameras (Logitech BRIO): the board's USB-C port runs at USB 3 speed with the plug one way
+  round only. The other way everything falls back to USB 2, and the BRIO then sends 1024x576
+  uncompressed at 15 fps instead of 30. Future Depth shows the camera's link under **USB link**
+  and warns in amber when a USB 3 camera is on a USB 2 link.
 * MIPI OS08A20: boot with `imx95-19x19-frdm-pro-os08a20-isp.dtb` (U-Boot `fdtfile`). The app sets
   `LIBCAMERA_PIPELINES_MATCH_LIST=nxp/neo,uvcvideo,imx8-isi` so libcamera uses the Neo ISP; the ISP
   delivers 1920x1080 at 60 fps and the G2D scales it to the model's 1024x576.
@@ -298,6 +370,9 @@ message goes into the feed's `NEWS`, which boards show as "What's new".
 * Model (`future-beets-model`): trained with Ultralytics YOLO11 (**AGPL-3.0**) on PhenoBench
   (CC BY-SA 4.0). Check the Ultralytics licence before shipping it in a product.
 * Videos (`future-beets-videos`): derived from PhenoBench (CC BY-SA 4.0).
+* Future Depth application: Proprietary (see `recipes-demos/future-depth/files/LICENSE.txt`).
+* Model (`future-depth-model`): Meta DINOv3 weights under the **DINOv3 License**; the depth head
+  was trained on NYU Depth v2. Read the DINOv3 License before shipping it in a product.
 * `future-demo-agent`: Proprietary (see `recipes-demos/future-demo-agent/files/LICENSE.txt`).
 * `future-agentic-nms`: BSD-3-Clause (NXP), see `recipes-demos/future-agentic-nms/files/app/LICENSE.txt`.
   The Python packages it downloads on the board have their own licences.

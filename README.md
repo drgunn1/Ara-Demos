@@ -8,13 +8,14 @@
 ![Yocto](https://img.shields.io/badge/Yocto-wrynose-purple)
 ![BSP](https://img.shields.io/badge/BSP-imx--yocto--bsp_6.18.37--2.1.0-purple)
 
-This repository holds `meta-ara-demos`, a Yocto layer with two ready-to-build demos. One runs computer
-vision on the Ara240 and the other runs a generative AI agent on it. Add the layer to an i.MX BSP build and
+This repository holds `meta-ara-demos`, a Yocto layer with ready-to-build demos. Two run computer
+vision on the Ara240 and the others run a generative AI agent on it. Add the layer to an i.MX BSP build and
 each demo installs as a package with its own command and systemd service.
 
 | | Demo | AI workload | What it shows |
 |---|---|---|---|
 | 🌱 | [**Future Beets the Weeds**](#-future-beets-the-weeds) | YOLO11s-pose, int8, 1024×576 | Real-time precision agriculture: finds sugar beets and weeds in video and gives a laser aim point for each weed |
+| 📏 | [**Future Depth**](#-future-depth) | Meta DINOv3 ViT-B/16 + DPT head, int8, 512×288 | Monocular depth: one ordinary camera, and how far away everything in the picture is |
 | 🛡️ | [**Agentic AI Network Monitoring System**](#%EF%B8%8F-futurenxp-agentic-ai-network-monitoring-system) | Qwen2.5-7B-Instruct LLM + MCP tools | Building-automation security: detects BACnet network anomalies and lets you ask an AI agent about them in plain language |
 | 🤖 | [**Ara240 Demo Agent**](#-ara240-demo-agent) | Qwen2.5-7B-Instruct LLM + tool calling | The front end for the demos: ask which demos are on the board, whether they are up to date, and have it run them |
 
@@ -59,6 +60,48 @@ Keys: <kbd>Space</kbd>/<kbd>P</kbd> play/pause · <kbd>W</kbd> boxes · <kbd>H</
 <kbd>I</kbd> info · <kbd>Esc</kbd>/<kbd>Q</kbd> close.
 
 📦 Packages: `future-beets`, `future-beets-model`, `future-beets-videos` → `/opt/ara-demos/future-beets/`
+
+---
+
+## 📏 Future Depth
+
+A Qt (PySide6) application for monocular depth. Meta's **DINOv3 ViT-B/16** vision foundation model,
+with a DPT depth head trained on NYU Depth v2, estimates the distance of every part of a single
+camera's picture. The camera and a colour depth map are shown side by side.
+
+```mermaid
+flowchart LR
+    SRC["Video source<br/>USB UVC · MIPI OS08A20 · MP4"] --> DEC["Decode<br/>VPU / ISP"]
+    DEC --> G2D["Scale to 512×288<br/>G2D"]
+    G2D --> NPU["DINOv3 ViT-B/16 + DPT<br/>Ara240 via NNStreamer"]
+    NPU --> MAP["Depth map<br/>centre / nearest distance"]
+    MAP --> UI["Qt window<br/>camera + depth side by side"]
+```
+
+**Highlights**
+
+- **A foundation model on the edge:** an 86 M-parameter vision transformer runs entirely on the Ara240,
+  about 14 depth maps per second.
+- **Made for int8:** DINOv3's register tokens carry huge activations that break int8. They are folded
+  into per-layer constants, so only the image tokens run on the NPU, and the depth head is fine-tuned
+  on a simulated int8 backbone.
+- **Live distances:** distance at the centre of the picture and to the nearest object, auto or fixed
+  depth range, three colour maps.
+- **USB 3 check:** shows the camera's USB link and warns when a USB 3 camera has fallen back to USB 2.
+
+**Run it**
+
+```sh
+future-depth                          # full screen on the Weston display
+future-depth --windowed               # in a window
+future-depth --camera C270            # start on another camera (default: Logitech BRIO)
+systemctl enable --now future-depth   # start now and at every boot
+```
+
+Keys: <kbd>Space</kbd>/<kbd>P</kbd> play/pause · <kbd>R</kbd> range · <kbd>C</kbd> colours ·
+<kbd>H</kbd> headless · <kbd>I</kbd> info · <kbd>Esc</kbd>/<kbd>Q</kbd> close.
+
+📦 Packages: `future-depth`, `future-depth-model` → `/opt/ara-demos/future-depth/`
 
 ---
 
@@ -162,6 +205,7 @@ Add the demos you want to `conf/local.conf`:
 
 ```
 IMAGE_INSTALL:append = " future-beets"
+IMAGE_INSTALL:append = " future-depth"
 IMAGE_INSTALL:append = " future-agentic-nms"
 IMAGE_INSTALL:append = " future-demo-agent"
 ```
@@ -187,6 +231,12 @@ meta-ara-demos/
     │       ├── app/               # Qt app, GStreamer pipelines, launch scripts
     │       ├── model/             # YOLO11s-pose compiled for the Ara240
     │       └── videos/            # PhenoBench-derived demo clips
+    ├── future-depth/              # 📏 monocular depth demo
+    │   ├── future-depth_1.0.bb
+    │   ├── future-depth-model_1.0.bb
+    │   └── files/
+    │       ├── app/               # Qt app, GStreamer pipelines, launch script
+    │       └── model/             # DINOv3 ViT-B/16 + DPT head compiled for the Ara240
     ├── future-agentic-nms/        # 🛡️ BACnet agentic monitoring demo
     │   ├── future-agentic-nms_1.0.bb
     │   └── files/
@@ -212,6 +262,8 @@ meta-ara-demos/
 | Future Beets application | Proprietary ([LICENSE.txt](meta-ara-demos/recipes-demos/future-beets/files/LICENSE.txt)) |
 | Future Beets model | Trained with Ultralytics YOLO11 (**AGPL-3.0**) on PhenoBench (CC BY-SA 4.0). Check the Ultralytics licence before you ship it in a product. |
 | Future Beets videos | CC BY-SA 4.0 (derived from PhenoBench) |
+| Future Depth application | Proprietary ([LICENSE.txt](meta-ara-demos/recipes-demos/future-depth/files/LICENSE.txt)) |
+| Future Depth model | Meta DINOv3 weights under the **DINOv3 License**; depth head trained on NYU Depth v2. Read the DINOv3 License before you ship it in a product. |
 | Ara240 Demo Agent | Proprietary ([LICENSE.txt](meta-ara-demos/recipes-demos/future-demo-agent/files/LICENSE.txt)). The Qwen2.5-7B-Instruct model it uses is downloaded on the board and has its own licence. |
 | Agentic NMS | BSD-3-Clause, NXP ([LICENSE.txt](meta-ara-demos/recipes-demos/future-agentic-nms/files/app/LICENSE.txt)). Python packages downloaded on the board have their own licences. |
 

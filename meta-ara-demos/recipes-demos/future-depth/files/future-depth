@@ -1,0 +1,4 @@
+#!/bin/sh
+# Start the "Future Depth" demo on the Weston display.
+# Options are passed through, e.g.:  future-depth --windowed
+exec /opt/ara-demos/future-depth/run_demo_qt.sh "$@"
