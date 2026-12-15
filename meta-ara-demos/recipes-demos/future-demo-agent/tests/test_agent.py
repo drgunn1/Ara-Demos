@@ -106,7 +106,7 @@ class TestCleanup(unittest.TestCase):
 class TestRegistry(unittest.TestCase):
     def test_manifests_and_states(self):
         reg = Registry(dirs=[DEMOS_D], runner=FakeSystem(), updater_module=FakeUpdater())
-        self.assertEqual([m["id"] for m in reg.visible()], ["future-beets", "future-agentic-nms"])
+        self.assertEqual([m["id"] for m in reg.visible()], ["future-beets", "future-depth", "future-agentic-nms"])
         st = {d["id"]: d for d in reg.states()}
         self.assertEqual(st["future-beets"]["installed"], "1.0-r3")
         self.assertEqual(st["future-beets"]["state"], "stopped")
@@ -156,6 +156,46 @@ class TestRegistry(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertRegex(r["url"], r"^http://.+:8080$")
 
+    def test_loading_gui_demo(self):
+        sysm = FakeSystem()
+        reg = Registry(dirs=[DEMOS_D], runner=sysm, updater_module=FakeUpdater())
+        m = reg.demos["future-beets"]
+        with SystemdHere():
+            r = reg.start("future-beets")
+        self.assertTrue(r["ok"])
+        t0 = r["started_at"]
+        sysm.journal = "INFO Camera camera_manager.cpp:340 libcamera\n"
+        with mock.patch.object(registry_mod.time, "time", return_value=t0 + 4.5):
+            state, msg = reg.load_check(m, t0)
+        self.assertEqual(state, "loading")
+        self.assertIn("YOLO11s-pose", msg)                 # load_steps at 4 s
+        sysm.journal += "playing 09_sim-boom-camera.mp4\n"
+        self.assertEqual(reg.load_check(m, t0)[0], "ready")
+        sysm.active.clear()                                # it died
+        state, msg = reg.load_check(m, t0)
+        self.assertEqual(state, "failed")
+        self.assertIn("stopped while loading", msg)
+
+    def test_loading_web_demo(self):
+        sysm = FakeSystem()
+        reg = Registry(dirs=[DEMOS_D], runner=sysm, updater_module=FakeUpdater())
+        m = reg.demos["future-agentic-nms"]
+        with mock.patch.object(registry_mod.os.path, "exists", return_value=True):
+            r = reg.start("future-agentic-nms")
+        t0 = r["started_at"]
+        self.assertEqual(reg.load_seconds(m), 45)
+        sysm.active.clear()                                # waiting for bacnet-mcp: a queued job
+        sysm.jobs.add("bacnet-backend.service")
+        self.assertEqual(reg.load_check(m, t0)[0], "loading")
+        sysm.jobs.clear()
+        self.assertEqual(reg.load_check(m, t0)[0], "failed")
+        sysm.active.add("bacnet-backend.service")
+        with mock.patch.object(Registry, "_http_up", return_value=False) as up:
+            self.assertEqual(reg.load_check(m, t0)[0], "loading")
+        up.assert_called_with("http://127.0.0.1:8080/")
+        with mock.patch.object(Registry, "_http_up", return_value=True):
+            self.assertEqual(reg.load_check(m, t0)[0], "ready")
+
     def test_installed_without_package(self):
         import tempfile, shutil as sh
         tmp = tempfile.mkdtemp()
@@ -201,7 +241,7 @@ class TestAgent(unittest.TestCase):
         self.fake.replies = ["You have two demos: one for farms and one for buildings."]
         reply, shown, cards, _ = collect(self.ag, "What demos are available?")
         self.assertEqual(cards[0]["type"], "demos")
-        self.assertEqual(len(cards[0]["demos"]), 2)
+        self.assertEqual(len(cards[0]["demos"]), 3)
         self.assertEqual(reply, "You have two demos: one for farms and one for buildings.")
         req = self.fake.requests[0]
         self.assertNotIn("tools", req)                       # the comment turn gets no tools

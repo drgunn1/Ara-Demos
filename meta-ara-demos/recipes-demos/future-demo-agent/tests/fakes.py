@@ -90,6 +90,8 @@ class FakeSystem:
         self.active = set()          # active units
         self.calls = []
         self.die_on_start = set()    # units that exit at once
+        self.journal = "Failed to open camera /dev/video3\n"
+        self.jobs = set()            # units with a start job still waiting
 
     def __call__(self, cmd, timeout=15):
         self.calls.append(cmd)
@@ -108,6 +110,8 @@ class FakeSystem:
             if sub == "stop":
                 self.active.difference_update(units)
                 return 0, "", ""
+            if sub == "show":
+                return 0, ("1234\n" if units and units[-1] in self.jobs else "\n"), ""
             return 0, "", ""
         if c == "systemd-run":
             unit = next(a.split("=", 1)[1] for a in cmd if a.startswith("--unit=")) + ".service"
@@ -117,7 +121,7 @@ class FakeSystem:
         if c == "pgrep":
             return 1, "", ""
         if c == "journalctl":
-            return 0, "Failed to open camera /dev/video3\n", ""
+            return 0, self.journal, ""
         return 0, "", ""
 
 

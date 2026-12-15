@@ -28,6 +28,11 @@ Manifest fields (all but id and title optional):
   conflicts        ids of demos to stop before this one starts
   hidden           true: not offered as a demo (the agent itself), still checked for updates
   order            sort key in lists
+  load_seconds     about how long the demo takes to load (for the progress bar; default 10 for
+                   gui demos, 45 for web ones)
+  load_steps       [[seconds, "what it is doing"], ...]: the status text under the progress bar
+  ready_log        gui demos: a regex; the demo is loaded when a line of its log matches it
+  ready_url        web demos: the demo is loaded when this answers (default: url, on 127.0.0.1)
 """
 import glob
 import json
@@ -38,6 +43,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEMO_DIRS = [d for d in os.environ.get("AGENT_DEMO_DIRS", "").split(":") if d] or [
@@ -180,7 +187,8 @@ class Registry:
             head = os.path.join(d, ".git", "HEAD")
             if os.path.isfile(head):
                 try:
-                    ref = open(head).read().strip()
+                    with open(head) as f:
+                        ref = f.read().strip()
                     if ref.startswith("ref: "):
                         with open(os.path.join(d, ".git", ref[5:])) as f:
                             ref = f.read().strip()
@@ -290,6 +298,7 @@ class Registry:
                 stopped.append(o["title"])
         note = f" (stopped {', '.join(stopped)} first)" if stopped else ""
 
+        t0 = time.time()
         if m["kind"] == "gui":
             unit = f"{UNIT_PREFIX}{m['id']}"
             if shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"):
@@ -318,7 +327,7 @@ class Registry:
                 return {"ok": False, "state": "stopped", "id": m["id"],
                         "message": f"{title} stopped right after starting." + (f" Last log: {tail}" if tail else "")}
             how = f" with {', '.join(options)}" if options else ""
-            return {"ok": True, "state": "running", "id": m["id"], "url": None,
+            return {"ok": True, "state": "running", "id": m["id"], "url": None, "started_at": t0,
                     "message": f"{title} is starting on the display{how}{note}."}
 
         if not m.get("service"):
@@ -333,7 +342,66 @@ class Registry:
         msg = f"{title} is starting{note}."
         if url:
             msg += f" Open {url} in a browser once it is up (it can take a minute or two)."
-        return {"ok": True, "state": "starting", "id": m["id"], "url": url, "message": msg}
+        return {"ok": True, "state": "starting", "id": m["id"], "url": url, "message": msg, "started_at": t0}
+
+    # ------------------------------------------------------------ loading progress
+    def load_seconds(self, m):
+        return float(m.get("load_seconds") or (45 if m["kind"] in ("web", "service") else 10))
+
+    def load_step(self, m, elapsed):
+        """The status text for this moment of the demo's loading."""
+        text = f"Starting {m.get('short_title', m['title'])}…"
+        for at, step in m.get("load_steps", []):
+            if elapsed >= at:
+                text = step
+        return text
+
+    def _ready_url(self, m):
+        if m.get("ready_url"):
+            return m["ready_url"]
+        return m["url"].replace("{ip}", "127.0.0.1") if m.get("url") else None
+
+    @staticmethod
+    def _http_up(url, timeout=2):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                return r.status < 500
+        except urllib.error.HTTPError as e:
+            return e.code < 500        # it answers: up (a 404 on / is still a server)
+        except (OSError, ValueError):
+            return False
+
+    def load_check(self, m, started_at):
+        """How a demo started at started_at (time.time()) is loading:
+        ("loading" | "ready" | "failed", message)."""
+        elapsed = time.time() - started_at
+        state = self.run_state(m)
+        if state == "stopped" and m.get("service") and m["kind"] != "gui":
+            # its start job may still wait for the units it comes after (e.g. bacnet-mcp)
+            rc, job, _ = self.run_cmd(["systemctl", "show", "--property=Job", "--value", m["service"]], timeout=5)
+            if rc == 0 and job.strip():
+                return "loading", self.load_step(m, elapsed)
+        if state in ("stopped", "failed"):
+            unit = f"{UNIT_PREFIX}{m['id']}.service" if m["kind"] == "gui" else m.get("service", "")
+            rc, log, _ = self.run_cmd(["journalctl", "-u", unit, "-n", "3", "--no-pager", "-o", "cat",
+                                       f"--since=@{int(started_at)}"], timeout=5)
+            tail = " ".join(log.split())[-300:] if rc == 0 else ""
+            return "failed", f"{m['title']} stopped while loading." + (f" Last log: {tail}" if tail else "")
+        url = self._ready_url(m) if m["kind"] in ("web", "service") else None
+        if url:
+            return ("ready", "The dashboard is up.") if state == "running" and self._http_up(url) else \
+                ("loading", self.load_step(m, elapsed))
+        if m["kind"] == "gui" and m.get("ready_log"):
+            rc, log, _ = self.run_cmd(["journalctl", "-u", f"{UNIT_PREFIX}{m['id']}.service", "--no-pager",
+                                       "-o", "cat", f"--since=@{int(started_at)}"], timeout=5)
+            if rc == 0 and re.search(m["ready_log"], log, re.M):
+                return "ready", f"{m['title']} is on the display."
+            if rc == 0 and elapsed < 3 * self.load_seconds(m):
+                return "loading", self.load_step(m, elapsed)
+        # nothing to watch: loaded once it has run for its usual load time
+        if state == "running" and elapsed >= self.load_seconds(m):
+            return "ready", f"{m['title']} is running."
+        return "loading", self.load_step(m, elapsed)
 
     def stop(self, demo_id):
         m = self.demos.get(demo_id) or self.find(demo_id)

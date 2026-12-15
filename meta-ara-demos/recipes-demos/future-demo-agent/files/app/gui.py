@@ -3,18 +3,21 @@
 Left: the conversation with the agent (typed questions or the quick-question buttons).
 Right: the demos on this board with Run / Stop buttons and their state, and Check for updates.
 Header: the model's state on the Ara240 (loading / ready / offline) and its speed.
+Loading screen: over the whole window, with a progress bar, while a demo loads (and while the
+AI model loads onto the Ara240 when the agent starts).
 """
+import math
 import os
 import subprocess
 import threading
 import time
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtSvgWidgets import QSvgWidget
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QScroller,
-    QSizePolicy, QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QScrollArea,
+    QScroller, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from llm_client import LLM_DIR, MODEL_REPO
@@ -56,6 +59,14 @@ QPushButton#close {{ background: transparent; border: none; font-size: 26px; col
 QLineEdit {{ background: #262c30; color: white; font-size: 21px; border: 2px solid #3a4348;
              border-radius: 12px; padding: 12px 16px; }}
 QLineEdit:focus {{ border-color: {GREEN}; }}
+QFrame#veil {{ background: rgba(10, 12, 13, 225); }}
+QFrame#loadbox {{ background: #1f2427; border: 2px solid #3a4348; border-radius: 16px; }}
+QLabel#loadtitle {{ font-size: 34px; font-weight: 800; color: white; }}
+QLabel#loadstep {{ font-size: 22px; color: #d8f5e8; }}
+QProgressBar {{ background: #2b3236; border: none; border-radius: 14px; height: 28px;
+                color: white; font-size: 17px; font-weight: 700; text-align: center; }}
+QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {DARK_GREEN}, stop:1 {GREEN});
+                       border-radius: 14px; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; }}
 QScrollBar::handle:vertical {{ background: #3a4348; border-radius: 5px; min-height: 40px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
@@ -103,6 +114,7 @@ class Bridge(QObject):
     states = Signal(object)                  # demo states
     llm = Signal(str, object)                # model state, tokens/s
     install = Signal(object, object)         # install card, status dict
+    load = Signal(int, str, str)             # loading screen: job number, state, message
 
 
 # ------------------------------------------------------------------------------------ chat
@@ -175,6 +187,197 @@ class Card(QFrame):
         self.v.setSpacing(6)
 
 
+# ------------------------------------------------------------------------------------ loading screen
+class LoadingScreen(QFrame):
+    """Covers the window while a demo (or the AI model) loads: title, progress bar, what it is
+    doing now, and Cancel / keep-loading-in-the-background buttons.
+
+    The demos don't report their progress, so the bar follows the time the demo usually takes
+    (load_seconds in its manifest): 90 % at that time, then creeping towards 99 % until the
+    demo is really up (its log line, its web page or its window), when it jumps to 100 %."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("veil")
+        self.job = 0                 # bumped by every new loading: old threads' news is ignored
+        self.kind = None             # "demo" / "model" / None (hidden)
+        self.demo = None
+        self.started_at = None       # time.time() the load began (None: waiting for the start)
+        self.expected = 10.0
+        self.done = False
+        self.on_cancel = None
+        self.on_background = None
+        outer = QVBoxLayout(self)
+        outer.addStretch(1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        box = QFrame()
+        box.setObjectName("loadbox")
+        box.setFixedWidth(980)
+        v = QVBoxLayout(box)
+        v.setContentsMargins(44, 36, 44, 32)
+        v.setSpacing(16)
+        top = QHBoxLayout()
+        top.setSpacing(18)
+        if os.path.exists(LOGO):
+            lb = QFrame()
+            lb.setObjectName("logo")
+            ll = QHBoxLayout(lb)
+            ll.setContentsMargins(10, 6, 10, 6)
+            logo = QSvgWidget(LOGO)
+            logo.setFixedSize(133, 46)
+            ll.addWidget(logo)
+            top.addWidget(lb, 0, Qt.AlignVCenter)
+        tt = QVBoxLayout()
+        tt.setSpacing(2)
+        self.title = _label("", "loadtitle")
+        self.sub = _label("", "subtitle")
+        tt.addWidget(self.title)
+        tt.addWidget(self.sub)
+        top.addLayout(tt, 1)
+        v.addLayout(top)
+        v.addSpacing(8)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setFormat("%p%")
+        self.bar.setFixedHeight(28)
+        v.addWidget(self.bar)
+        self.step = _label("", "loadstep")
+        v.addWidget(self.step)
+        self.timeinfo = _label("", "small")
+        v.addWidget(self.timeinfo)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        self.bg_btn = _button("", lambda: self._background())
+        self.cancel_btn = _button("Cancel", lambda: self._cancel(), "danger")
+        btns.addWidget(self.bg_btn)
+        btns.addWidget(self.cancel_btn)
+        v.addLayout(btns)
+        row.addWidget(box)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(1)
+        self.tick = QTimer(self)
+        self.tick.timeout.connect(self._tick)
+        self.hide()
+
+    # -- what is loading ------------------------------------------------------------------
+    def _open(self, kind, title, sub, step, expected, background_text):
+        self.job += 1
+        self.kind, self.done = kind, False
+        self.expected = max(float(expected), 1.0)
+        self.title.setText(title)
+        self.sub.setText(sub)
+        self.step.setText(step)
+        self.timeinfo.setText("")
+        self.bar.setValue(0)
+        self.bar.show()
+        self.bg_btn.setText(background_text)
+        self.bg_btn.show()
+        self.cancel_btn.setText("Cancel")
+        self.cancel_btn.setObjectName("danger")
+        self.cancel_btn.setStyleSheet("")
+        self.cancel_btn.show()
+        print(f"[gui] loading screen ({kind}): {title}: {step}", flush=True)
+        self.setGeometry(self.parentWidget().rect())
+        self.raise_()
+        self.show()
+        self.tick.start(100)
+        return self.job
+
+    def open_demo(self, m, expected, on_cancel, on_background):
+        """A demo was asked to start; the clock starts with demo_started()."""
+        self.demo, self.started_at = m, None
+        self.on_cancel, self.on_background = on_cancel, on_background
+        where = "a web dashboard" if m["kind"] == "web" else "the display"
+        return self._open("demo", f"Starting {m['title']}", f"It opens on {where} when it is loaded.",
+                          f"Starting {m.get('short_title', m['title'])}…", expected, "Keep loading in background")
+
+    def demo_started(self, started_at):
+        if self.kind == "demo" and self.started_at is None:
+            self.started_at = started_at or time.time()
+
+    def open_model(self, step):
+        self.demo, self.started_at = None, time.time()
+        self.on_cancel = self.on_background = None
+        job = self._open("model", "Starting the Ara240 Demo Agent",
+                         "Loading the AI assistant, Qwen2.5-7B-Instruct, onto the NXP Ara240.",
+                         step, 90, "Use the demos meanwhile")
+        self.cancel_btn.hide()
+        return job
+
+    def set_step(self, text):
+        if self.kind and not self.done and text:
+            self.step.setText(text)
+
+    def finish(self, text, linger_ms=1200):
+        if not self.kind or self.done:
+            return
+        self.done = True
+        self.tick.stop()
+        self.bar.setValue(1000)
+        print(f"[gui] loading screen ({self.kind}): done: {text}", flush=True)
+        self.step.setText("✓ " + text)
+        self.timeinfo.setText("")
+        self.bg_btn.hide()
+        self.cancel_btn.hide()
+        job = self.job
+        QTimer.singleShot(linger_ms, lambda: self.close_screen() if self.job == job else None)
+
+    def fail(self, text):
+        if not self.kind or self.done:
+            return
+        self.done = True
+        self.tick.stop()
+        print(f"[gui] loading screen ({self.kind}): failed: {text}", flush=True)
+        self.bar.hide()
+        if self.kind == "demo" and self.demo:
+            self.title.setText(f"Couldn't start {self.demo['title']}")
+        self.step.setText("✕ " + text)
+        self.timeinfo.setText("")
+        self.bg_btn.hide()
+        self.cancel_btn.setText("Close")
+        self.cancel_btn.setObjectName("primary")
+        self.cancel_btn.setStyleSheet("")
+        self.cancel_btn.show()
+        self.on_cancel = None
+
+    def close_screen(self):
+        self.job += 1
+        self.kind = None
+        self.tick.stop()
+        self.hide()
+
+    # -- the bar --------------------------------------------------------------------------
+    def progress(self, elapsed):
+        """0..1: linear to 0.9 at the expected time, then slowly towards 0.99."""
+        x = elapsed / self.expected
+        return 0.9 * x if x < 1 else 0.9 + 0.09 * (1 - math.exp(-(x - 1) * 1.5))
+
+    def _tick(self):
+        if not self.kind or self.done:
+            return
+        elapsed = time.time() - self.started_at if self.started_at else 0.0
+        self.bar.setValue(max(self.bar.value(), int(1000 * self.progress(elapsed))))
+        if elapsed >= 1:
+            usual = f"usually about {self.expected:.0f} s" if self.expected < 120 else \
+                f"usually about {self.expected / 60:.0f} min"
+            self.timeinfo.setText(f"{elapsed:.0f} s  ·  {usual}"
+                                  + ("  ·  taking longer than usual" if elapsed > 2 * self.expected else ""))
+
+    def _cancel(self):
+        cb = self.on_cancel
+        self.close_screen()
+        if cb:
+            cb()
+
+    def _background(self):
+        cb = self.on_background
+        self.close_screen()
+        if cb:
+            cb()
+
+
 # ------------------------------------------------------------------------------------ window
 class AgentWindow(QWidget):
     def __init__(self, agent, registry, connector, windowed=False):
@@ -192,6 +395,8 @@ class AgentWindow(QWidget):
         self.bridge.states.connect(self._on_states)
         self.bridge.llm.connect(self._on_llm)
         self.bridge.install.connect(self._on_install)
+        self.bridge.load.connect(self._on_load)
+        self.boot_done = False       # the start-up loading screen (AI model) was shown or isn't needed
         agent.llm_ready = lambda: self.llm_state == "ready"
 
         self.setObjectName("root")
@@ -206,6 +411,7 @@ class AgentWindow(QWidget):
         body.addWidget(self._chat(), 3)
         body.addWidget(self._panel(), 2)
         root.addLayout(body, 1)
+        self.loading = LoadingScreen(self)
 
         QShortcut(QKeySequence("Ctrl+Q"), self, self.close)
         self.welcome()
@@ -219,6 +425,20 @@ class AgentWindow(QWidget):
             self.show()
         else:
             self.showFullScreen()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, "loading"):
+            self.loading.setGeometry(self.rect())
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        # a gui demo's window takes the keyboard focus from ours when it appears: it is loaded
+        if e.type() == QEvent.ActivationChange and not self.isActiveWindow():
+            ld = self.loading
+            if ld.kind == "demo" and ld.started_at and ld.demo["kind"] == "gui" \
+                    and time.time() - ld.started_at > 0.5:
+                ld.finish(f"{ld.demo['title']} is on the display.", 600)
 
     # -- layout ---------------------------------------------------------------------------
     def _header(self):
@@ -401,6 +621,8 @@ class AgentWindow(QWidget):
         """A button: run a tool without asking the model, and show the result."""
         if self.busy:
             return
+        if tool == "run_demo":
+            self._open_demo_loading(args["demo"])
         turn = Turn(False)
         turn.set_hint({"run_demo": "Starting…", "stop_demo": "Stopping…"}.get(tool, "Looking that up…"))
         self._add(turn)
@@ -426,12 +648,132 @@ class AgentWindow(QWidget):
                 turn.add_card(w)
             if data.get("type") in ("action", "updates"):
                 self.refresh_states()
+            if data.get("type") == "action" and data.get("action") == "run":
+                self._demo_start_result(data)
         elif kind == "done":
             turn.set_hint("")
             if data:   # the final reply (cleaned, a cut-off sentence trimmed)
                 turn.set_text(data)
             self.set_busy(False)
         self._scroll_down()
+
+    # -- loading screen -------------------------------------------------------------------
+    def _open_demo_loading(self, demo_id):
+        m = self.reg.demos.get(demo_id) or self.reg.find(demo_id)
+        if not m or m.get("hidden"):
+            return
+        ld = self.loading
+        if ld.kind == "demo" and ld.demo is m and not ld.done:
+            return
+        if ld.kind == "model":
+            self.boot_done = True     # the model keeps loading; the header pill shows it
+        ld.open_demo(m, self.reg.load_seconds(m),
+                     on_cancel=lambda: self._cancel_demo(m),
+                     on_background=lambda: self.say(f"{m['title']} keeps loading in the background. "
+                                                    "Its tile shows when it is running."))
+
+    def _demo_start_result(self, c):
+        """The answer of registry.start(): follow the loading, or say why it didn't start."""
+        m = self.reg.demos.get(c.get("id"))
+        if not m:
+            return
+        ld = self.loading
+        mine = ld.kind == "demo" and ld.demo is m and not ld.done
+        if not c.get("ok"):
+            if mine:
+                ld.fail(c.get("message", "It didn't start."))
+            return
+        if not c.get("started_at"):          # it was already running
+            if mine:
+                ld.finish(c.get("message", ""), 1500)
+            return
+        if not mine:                         # started from the chat: open the screen now
+            self._open_demo_loading(m["id"])
+        ld.demo_started(c["started_at"])
+        threading.Thread(target=self._follow_load, args=(ld.job, m, c["started_at"]), daemon=True).start()
+
+    def _follow_load(self, job, m, started_at):
+        """Watch a demo load (thread): its log line, web page or service state, once a second."""
+        expected = self.reg.load_seconds(m)
+        limit = max(4 * expected, expected + 60)
+        while self.loading.job == job:
+            try:
+                state, msg = self.reg.load_check(m, started_at)
+            except Exception as e:  # noqa: BLE001
+                print(f"[gui] load check failed: {e}", flush=True)
+                state, msg = "loading", ""
+            if state == "loading" and time.time() - started_at > limit:
+                state, msg = "failed", (f"{m['title']} is taking much longer than usual to load. It may still "
+                                        "come up: its tile on the right shows its state.")
+            try:
+                self.bridge.load.emit(job, state, msg)
+            except RuntimeError:     # the app is quitting
+                return
+            if state != "loading":
+                return
+            time.sleep(1)
+
+    def _on_load(self, job, state, msg):
+        ld = self.loading
+        if job != ld.job:
+            return
+        if state == "loading":
+            ld.set_step(msg)
+            return
+        self.refresh_states()
+        if state == "failed":
+            ld.fail(msg)
+            return
+        url = self.reg.url(ld.demo) if ld.demo else None
+        if url:
+            ld.finish(f"{ld.demo['title']} is ready. Open {url} in a browser.", 4000)
+        else:
+            ld.finish(msg)
+
+    def _cancel_demo(self, m):
+        turn = Turn(False)
+        turn.set_hint(f"Stopping {m['title']}…")
+        self._add(turn)
+
+        def work():
+            r = self.reg.stop(m["id"])
+            self.bridge.event.emit(turn, "text", r["message"])
+            self.bridge.event.emit(turn, "status", "")
+            self.refresh_states()
+        threading.Thread(target=work, daemon=True).start()
+
+    def _boot_screen(self, state):
+        """At start-up: a loading screen until the AI model is ready on the Ara240."""
+        if self.boot_done:
+            return
+        ld = self.loading
+        if state in ("ready", "missing", "downloading"):
+            self.boot_done = True
+            if ld.kind == "model":
+                if state == "ready":
+                    ld.finish("Qwen2.5-7B is ready on the Ara240.", 1500)
+                else:
+                    ld.close_screen()
+            return
+        step = ("Waiting for the eIQ AAF Connector to start…" if state == "down"
+                else "Loading Qwen2.5-7B-Instruct onto the Ara240…")
+        if ld.kind is None:
+            ld.open_model(step)
+            ld.on_background = self._boot_skipped
+            ld.expected = 90.0 if state == "down" else 55.0
+            ld.phase = state
+        elif ld.kind == "model":
+            if state != "down" and getattr(ld, "phase", None) == "down":
+                ld.phase = state      # the connector is up: the model load itself takes about 50 s
+                ld.expected = time.time() - ld.started_at + 55.0
+                print("[gui] loading screen (model): the connector is up, loading the model", flush=True)
+            ld.set_step(step)
+            if state == "down" and time.monotonic() - self.llm_since > 120:
+                self.boot_done = True
+                ld.fail("The eIQ AAF Connector isn't answering. The demo buttons work without it.")
+
+    def _boot_skipped(self):
+        self.boot_done = True
 
     # -- cards ----------------------------------------------------------------------------
     def _card(self, c):
@@ -617,6 +959,8 @@ class AgentWindow(QWidget):
             self.llm_state, self.llm_since = state, time.monotonic()
             if state == "ready" and was in ("loading", "absent"):
                 self.say("The AI model is loaded on the Ara240. Ask me anything about the demos.")
+        if hasattr(self, "loading"):
+            self._boot_screen(state)
         text, bg, fg = LLM_PILLS.get(state, LLM_PILLS["down"])
         self.pill.setText(text)
         self.pill.setStyleSheet(f"background:{bg}; color:{fg};")

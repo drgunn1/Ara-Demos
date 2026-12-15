@@ -57,12 +57,11 @@ FILES:${PN} = " \
 "
 CONFFILES:${PN} = "${sysconfdir}/default/future-demo-agent"
 
-# Installed but not started at boot, as for the other demos in this layer:
-#   systemctl enable --now future-demo-agent
-# To make it the board's front end at every boot, add to local.conf:
-#   SYSTEMD_AUTO_ENABLE:future-demo-agent = "enable"
+# The board's front end: started at every boot (it shows a loading screen until the AI model is
+# loaded on the Ara240). To install it without starting it at boot, add to local.conf:
+#   SYSTEMD_AUTO_ENABLE:future-demo-agent = "disable"
 SYSTEMD_SERVICE:${PN} = "future-demo-agent.service"
-SYSTEMD_AUTO_ENABLE:${PN} ?= "disable"
+SYSTEMD_AUTO_ENABLE:${PN} ?= "enable"
 
 # Only the Python standard library and PySide6 from the image: no pip/uv download on the board.
 # The model (about 10.5 GB) is downloaded once, by bacnet-demo-setup or from the agent's window.

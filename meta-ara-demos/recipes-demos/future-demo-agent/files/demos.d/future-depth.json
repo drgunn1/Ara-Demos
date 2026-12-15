@@ -54,5 +54,21 @@
     ]
   },
   "process_match": "python3 [f]uture_depth_qt",
+  "load_seconds": 7,
+  "ready_log": "^(playing|source:) ",
+  "load_steps": [
+    [
+      0,
+      "Starting Future Depth…"
+    ],
+    [
+      3,
+      "Looking for cameras…"
+    ],
+    [
+      5,
+      "Loading DINOv3 onto the Ara240…"
+    ]
+  ],
   "order": 15
 }

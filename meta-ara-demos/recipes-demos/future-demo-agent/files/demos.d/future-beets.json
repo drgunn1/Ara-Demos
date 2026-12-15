@@ -91,5 +91,25 @@
     ]
   },
   "process_match": "python3 [w]eed_demo_qt",
+  "load_seconds": 7,
+  "ready_log": "^playing ",
+  "load_steps": [
+    [
+      0,
+      "Starting Future Beets…"
+    ],
+    [
+      2,
+      "Looking for cameras…"
+    ],
+    [
+      4,
+      "Loading YOLO11s-pose onto the Ara240…"
+    ],
+    [
+      6,
+      "Opening the video…"
+    ]
+  ],
   "order": 10
 }

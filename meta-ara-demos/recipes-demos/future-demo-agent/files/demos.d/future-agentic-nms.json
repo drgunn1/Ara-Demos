@@ -42,5 +42,25 @@
       "hint": "Download the model once with: bacnet-demo-setup"
     }
   ],
+  "load_seconds": 45,
+  "ready_url": "http://127.0.0.1:8080/",
+  "load_steps": [
+    [
+      0,
+      "Starting the MCP tool server…"
+    ],
+    [
+      3,
+      "Checking that Qwen2.5-7B is ready on the Ara240…"
+    ],
+    [
+      10,
+      "Scanning the BACnet captures for anomalies…"
+    ],
+    [
+      35,
+      "Starting the web dashboard…"
+    ]
+  ],
   "order": 20
 }

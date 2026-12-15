@@ -243,7 +243,7 @@ them, replace that folder with `git archive` of a newer commit (without `tests/`
 
 `future-demo-agent` installs the Future Electronics front end for the demos to
 `/opt/ara-demos/future-demo-agent/`, plus `/usr/bin/future-demo-agent`, the unit
-`future-demo-agent.service` (installed, not enabled), settings in `/etc/default/future-demo-agent`
+`future-demo-agent.service` (enabled: it starts at boot), settings in `/etc/default/future-demo-agent`
 and the demo manifests in `/usr/share/ara-demos/demos.d/`.
 
 It is a PySide6 window (chat on the left, the demos with Run / Stop on the right) with an agent that
@@ -282,6 +282,15 @@ GUI demos are started in a transient unit `demo-agent-<id>.service` (so the agen
 and stop them), web/service demos with their own service. A GUI demo opens over the agent's window;
 closing it (Esc / Q) brings the agent back.
 
+**Loading screens.** While a demo starts, a screen over the agent's window shows a progress bar and
+what the demo is doing (`load_steps` in its manifest). The demos don't report progress, so the bar
+follows their usual load time (`load_seconds`: 90 % at that time, then slowly towards 99 %) and jumps
+to 100 % when the demo is really up: a line of its log matching `ready_log` or its window taking
+the focus (GUI demos), or its `ready_url` answering (web demos). Measured: Future Beets and Future
+Depth about 6 s, the network monitor about 45 s. **Cancel** stops the demo; **Keep loading in
+background** goes back to the chat. At start-up the same screen shows while the connector loads
+Qwen2.5-7B onto the Ara240 (**Use the demos meanwhile** skips it).
+
 **Adding a demo.** Add `recipes-demos/future-demo-agent/files/demos.d/<id>.json` (or drop one in
 `/etc/ara-demos/demos.d/` on a board). The fields are described at the top of `files/app/registry.py`;
 the two existing manifests are examples of a GUI demo and a web demo.
@@ -290,10 +299,10 @@ the two existing manifests are examples of a GUI demo and a web demo.
 future-demo-agent                       # full screen;  --windowed: in a window
 future-demo-agent --cli                 # text chat in a terminal (over SSH)
 future-demo-agent --ask "Are the demos up to date?"
-systemctl enable --now future-demo-agent
+systemctl disable --now future-demo-agent   # stop it and don't start it at boot
 ```
 
-To make it the board's front end at boot, add `SYSTEMD_AUTO_ENABLE:future-demo-agent = "enable"` to
+To install it without starting it at boot, add `SYSTEMD_AUTO_ENABLE:future-demo-agent = "disable"` to
 `conf/local.conf`.
 
 Tests (on a PC, no board needed: a fake connector, systemd and update feed):

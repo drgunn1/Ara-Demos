@@ -173,12 +173,16 @@ Clear requests are recognised directly and answered from the tools, with a short
 so they work even while the model is still loading. Anything else goes to the model with the tools.
 Each demo is a JSON manifest in `/usr/share/ara-demos/demos.d/`: add one there for a new demo.
 
+It starts at boot, with a loading screen until the model is on the Ara240. When it starts a demo, a
+loading screen with a progress bar shows what the demo is doing until it is on the display (or its
+dashboard answers).
+
 **Run it**
 
 ```sh
 future-demo-agent                          # full screen on the Weston display
 future-demo-agent --cli                    # text chat in a terminal (e.g. over SSH)
-systemctl enable --now future-demo-agent   # start now and at every boot
+systemctl disable --now future-demo-agent # stop it, and don't start it at boot
 ```
 
 📦 Package: `future-demo-agent` → `/opt/ara-demos/future-demo-agent/`
