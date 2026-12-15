@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Publish the meta-ara-demos packages to the boards' update feed.
+"""Publish the meta-ara-demos packages (and those of the layers in FEED_LAYERS) to the boards' update feed.
 
 Run it on the build machine after changing a demo:
 
   scripts/publish-feed.py -m "What changed, in a sentence or two"
 
 It
-  1. builds every recipe in this layer (bitbake),
+  1. builds every recipe in this layer and in the other layers of FEED_LAYERS (bitbake),
   2. compares each package's contents with the version already in the feed; a package whose
      contents changed but whose version didn't gets its recipe's PR raised (r0 -> r1 ...) and is
      built again, so boards see it as newer (commit those PR changes with your other changes),
   3. writes a signed apt repository (Packages, Release, InRelease) with every version of each
      package published so far, a NEWS file (your -m text, newest first) and manifest.json (the
-     newest version of each package and its contents),
+     newest version of each package and its contents); packages from other layers that these
+     packages need and that the boards' image doesn't have (scripts/feed-base-packages.txt) go
+     into the feed with them,
   4. uploads the new packages and the index to the GitHub release "apt-feed" of
      drgunn1/ara-demos, which boards read through /etc/apt/sources.list.d/ara-demos.sources
      (package ara-demos-update). Older versions stay in the release: boards install the newest,
@@ -23,6 +25,10 @@ Options:
   --serve PORT    after writing it, serve the feed over HTTP on this port until Ctrl-C (LAN tests)
   --no-build      use the packages already built
   --yes           don't ask before uploading
+
+Other layers: ARA_FEED_LAYERS (':'-separated paths) adds layers whose recipes are published too;
+by default the BSP's sources/meta-future-fun, if it is there (its future-fun package adds games
+to the Demo Agent, which recommends it).
 
 The feed is signed with a key in ~/.ara-demos-feed-gnupg (made on first use, no passphrase). Its
 public half is recipes-core/ara-demos-update/files/ara-demos-feed.gpg; boards trust only that key.
@@ -51,6 +57,14 @@ GNUPGHOME = os.path.expanduser("~/.ara-demos-feed-gnupg")
 KEY_UID = "Ara Demos package feed"
 PUBKEY = os.path.join(LAYER, "recipes-core", "ara-demos-update", "files", "ara-demos-feed.gpg")
 SKIP = re.compile(r"-(dbg|dev|staticdev|src|doc|locale(-.*)?|ptest)$")
+_extra = os.environ.get("ARA_FEED_LAYERS")
+if _extra is None:
+    _extra = os.path.join(BSP, "sources", "meta-future-fun")
+FEED_LAYERS = [LAYER] + [os.path.abspath(d) for d in _extra.split(":") if d and os.path.isdir(d)]
+# The packages a board has as flashed: a dependency of a feed package that isn't in this list is
+# published with it, so boards can install it. Refresh it from a freshly flashed board with
+#   ssh root@<board> "dpkg-query -W -f '\${Package}\\n'" > scripts/feed-base-packages.txt
+BASE_LIST = os.path.join(LAYER, "scripts", "feed-base-packages.txt")
 
 
 def run(cmd, **kw):
@@ -64,9 +78,64 @@ def out(cmd, **kw):
 
 def recipes():
     names = []
-    for bb in sorted(glob.glob(os.path.join(LAYER, "recipes-*", "*", "*.bb"))):
-        names.append((os.path.basename(bb).split("_")[0], bb))
+    for layer in FEED_LAYERS:
+        for bb in sorted(glob.glob(os.path.join(layer, "recipes-*", "*", "*.bb"))):
+            names.append((os.path.basename(bb).split("_")[0], bb))
     return names
+
+
+def deb_relations(deb):
+    """Package names in a .deb's Depends and Recommends (first choice of each alternative group;
+    a group already satisfied by any of its choices in `have` is left out by the caller)."""
+    groups = []
+    for field in ("Depends", "Recommends"):
+        for grp in re.split(r",\s*", deb_field(deb, field)):
+            alts = [a.strip().split()[0] for a in grp.split("|") if a.strip()]
+            if alts:
+                groups.append(alts)
+    return groups
+
+
+def dependencies(current, base):
+    """{package: .deb} of packages from other recipes that the packages in `current` need
+    (Depends and Recommends, recursively) and that neither `base` nor `current` has."""
+    debs, provides = {}, {}
+    for d in glob.glob(os.path.join(tmpdir(), "deploy", "deb", "*", "*.deb")):
+        name = os.path.basename(d).split("_")[0]
+        if SKIP.search(name):
+            continue
+        if name not in debs or os.path.getmtime(d) > os.path.getmtime(debs[name]):
+            debs[name] = d
+
+    def provider(virtual):   # read every package's Provides only if a name isn't a package
+        if not provides:
+            for name, d in debs.items():
+                r = subprocess.run(["dpkg-deb", "-f", d, "Provides"], capture_output=True, text=True)
+                for p in re.split(r",\s*", r.stdout.strip() if r.returncode == 0 else ""):
+                    if p.strip():
+                        provides.setdefault(p.split()[0], name)
+            provides.setdefault("", "")
+        return provides.get(virtual)
+
+    have = set(base) | set(current)
+    found, missing = {}, set()
+    todo = [c["path"] for c in current.values()]
+    while todo:
+        for alts in deb_relations(todo.pop()):
+            if any(a in have or a in found for a in alts):
+                continue
+            names = [a if a in debs else provider(a) for a in alts]
+            if any(n in have or n in found for n in names if n):
+                continue
+            name = next((n for n in names if n), None)
+            if name is None:
+                missing.add(" | ".join(alts))
+            elif name not in found and name not in have:
+                found[name] = debs[name]
+                todo.append(debs[name])
+    for m in sorted(missing):
+        print(f"!! {m}: needed by a feed package, but not in the boards' image or built here")
+    return found
 
 
 def bitbake(targets):
@@ -192,6 +261,8 @@ def main():
     a = ap.parse_args()
 
     recs = recipes()
+    if len(FEED_LAYERS) > 1:
+        print("== layers: " + ", ".join(os.path.basename(x) for x in FEED_LAYERS), flush=True)
     ensure_key()  # first: ara-demos-update ships its public half
     if not a.no_build:
         bitbake([r for r, _ in recs])
@@ -230,6 +301,23 @@ def main():
             raised.append(os.path.relpath(bb, LAYER))
         bitbake([r for r, _ in bumps])
 
+    # packages of other recipes that boards need for these (e.g. libraries the games use). They
+    # are never rebuilt for the feed: one whose version is already there keeps the feed's copy.
+    base = open(BASE_LIST).read().split() if os.path.exists(BASE_LIST) else []
+    if not base:
+        print(f"!! {BASE_LIST} is missing: no dependencies are published")
+    keep_old = set()
+    for pkg, deb in sorted(dependencies(current, base).items()):
+        ver = deb_field(deb, "Version")
+        current[pkg] = {"version": ver, "hash": content_hash(deb), "file": os.path.basename(deb),
+                        "path": deb, "size": os.path.getsize(deb), "recipe": None, "dependency": True}
+        old = manifest.get(pkg)
+        if old and old["version"] == ver:
+            current[pkg].update({k: old[k] for k in ("hash", "file", "size") if k in old})
+            keep_old.add(pkg)
+        elif old and newer(old["version"], ver):
+            sys.exit(f"{pkg}: the feed has {old['version']}, newer than the built {ver}")
+
     changed = sorted(p for p, c in current.items() if manifest.get(p, {}).get("version") != c["version"])
     if not changed:
         print("The feed is up to date: nothing to publish.")
@@ -242,9 +330,9 @@ def main():
     # the repository
     out_dir = a.local or tempfile.mkdtemp(prefix="ara-demos-feed-")
     os.makedirs(out_dir, exist_ok=True)
-    for c in current.values():
+    for p, c in current.items():
         dst = os.path.join(out_dir, c["file"])
-        if not os.path.exists(dst):
+        if p not in keep_old and not os.path.exists(dst):
             shutil.copy2(c["path"], dst)
     pk = out(["dpkg-scanpackages", "-m", ".", "/dev/null"], cwd=out_dir)
     pk = re.sub(r"^Filename: \./", "Filename: ", pk, flags=re.M)  # flat: release assets have no folders

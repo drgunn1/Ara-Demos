@@ -411,6 +411,17 @@ newest, and a board can go back with `apt-get install <package>=<version>` (for 
 `apt-get install future-beets=1.0-r1`; `apt-cache policy <package>` lists the versions). The
 message goes into the feed's `NEWS`, which boards show as "What's new".
 
+* **Other layers.** It also publishes the recipes of `sources/meta-future-fun` (games for the
+  Demo Agent: Doom and SuperTuxKart) when that layer is there; `ARA_FEED_LAYERS=dir1:dir2` sets the
+  other layers instead (empty: none). meta-future-fun makes `future-demo-agent` recommend its
+  `future-fun` package, so boards get the games with the agent's update.
+* **Dependencies.** Packages from other recipes that the feed's packages need (Depends and
+  Recommends, recursively), and that the boards' image doesn't have, are published with them (for
+  the games: OpenAL Soft, SDL2_mixer, SDL2_net, FluidSynth, WavPack). Their PR is never raised:
+  once a version is in the feed, that copy stays. The image's packages are listed in
+  `scripts/feed-base-packages.txt`. After changing what the boards' image contains, refresh it
+  from a freshly flashed board:
+  `ssh root@<board> "dpkg-query -W -f '\${Package}\n'" > scripts/feed-base-packages.txt`
 * `--local DIR --serve 8765`: write the feed to a folder and serve it on the LAN instead (for
   testing: point a board's `/etc/apt/sources.list.d/ara-demos.sources` at
   `http://<build machine>:8765/`).

@@ -521,10 +521,23 @@ class AgentWindow(QWidget):
         v.setContentsMargins(16, 16, 16, 16)
         v.setSpacing(12)
         v.addWidget(_label("Demos on this board", "paneltitle"))
+        # The tiles scroll, so the panel (and the fullscreen window) stays the screen's height
+        # however many demos are installed.  Weston kills a fullscreen client that asks to be
+        # taller than the output.
         self.tiles = {}
+        tiles = QScrollArea()
+        tiles.setWidgetResizable(True)
+        tiles.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        QScroller.grabGesture(tiles.viewport(), QScroller.LeftMouseButtonGesture)  # touch drag
+        inner = QWidget()
+        tv = QVBoxLayout(inner)
+        tv.setContentsMargins(0, 0, 8, 0)
+        tv.setSpacing(12)
         for m in self.reg.visible():
-            v.addWidget(self._tile(m))
-        v.addStretch(1)
+            tv.addWidget(self._tile(m))
+        tv.addStretch(1)
+        tiles.setWidget(inner)
+        v.addWidget(tiles, 1)
         self.update_label = _label("", "small")
         v.addWidget(self.update_label)
         btns = QHBoxLayout()
