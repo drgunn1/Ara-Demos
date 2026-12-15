@@ -8,8 +8,10 @@ How a question is answered
      model turn instead of two) and the 7B model never picks the wrong tool for them.
   2. Anything else goes to the model with the tools offered (native tool calling, plus tool
      calls the model writes as text, which Qwen does now and then).
-  3. Facts (demo names, versions, states, URLs) are shown exactly as the tools returned them, as
-     cards in the GUI; the model's text only comments on them. Without the model (still loading,
+  3. Facts (demo names, versions, states, URLs, the weather) are shown exactly as the tools
+     returned them, as cards in the GUI; the model's text only comments on them. Questions about
+     Future Electronics are answered by the model from the matching sections of the knowledge
+     files (knowledge.py), which are shown as a card too. Without the model (still loading,
      or not answering) the agent still answers clear requests, from the tool results alone.
 
 AGENT_ROUTER=0 sends everything to the model; AGENT_COMMENT=0 skips the model's comment after a
@@ -20,9 +22,13 @@ import os
 import re
 import time
 
+from knowledge import Knowledge
 from llm_client import MAX_PROMPT_TOKENS, LLMError
+from weather import Weather, WeatherError
 
-TOOL_NAMES = ("list_demos", "demo_info", "check_updates", "run_demo", "stop_demo", "install_updates")
+TOOL_NAMES = ("list_demos", "demo_info", "check_updates", "run_demo", "stop_demo", "install_updates",
+              "get_weather", "about_future_electronics")
+TOOL_ARGS = ("demo", "option", "location", "question")
 USE_ROUTER = os.environ.get("AGENT_ROUTER", "1") != "0"
 USE_COMMENT = os.environ.get("AGENT_COMMENT", "1") != "0"
 MAX_TOOL_ROUNDS = 3
@@ -32,6 +38,8 @@ REPLY_TOKENS = 300
 # The 7B model generates about 4 tokens/s on the Ara240 (prompt: about 100 tokens/s), so a reply
 # about a tool result shown on screen anyway is kept to one short sentence.
 COMMENT_TOKENS = int(os.environ.get("AGENT_COMMENT_TOKENS", "60"))
+# answers about Future Electronics are written by the model (the card shows the source meanwhile)
+ANSWER_TOKENS = int(os.environ.get("AGENT_ANSWER_TOKENS", "110"))
 UPDATE_CHECK_MAX_AGE = 600   # s: install_updates reuses a check this recent
 
 
@@ -52,8 +60,10 @@ class ToolResult:
 
 # ---------------------------------------------------------------------------------- tools
 class Tools:
-    def __init__(self, registry):
+    def __init__(self, registry, weather=None, knowledge=None):
         self.reg = registry
+        self.weather = weather or Weather()
+        self.knowledge = knowledge or Knowledge()
         self.last_check = None      # (time, result of check_updates)
 
     def schemas(self):
@@ -70,6 +80,12 @@ class Tools:
             _fn("run_demo", "Start a demo.", run_props, ["demo"]),
             _fn("stop_demo", "Stop a running demo.", {"demo": demo}, ["demo"]),
             _fn("install_updates", "Offer to install available demo updates (the user confirms on screen)."),
+            _fn("get_weather", "Current weather and the forecast for the next days.",
+                {"location": {"type": "string", "description": "city, e.g. 'Toronto' or 'Paris, France'; "
+                              "leave out for the local weather"}}),
+            _fn("about_future_electronics", "Facts about Future Electronics (the company that made these "
+                "demos): history, owner, locations, products, services, contact.",
+                {"question": {"type": "string", "description": "the user's question"}}, ["question"]),
         ]
 
     def execute(self, name, args):
@@ -79,9 +95,12 @@ class Tools:
             if fn is None:
                 return ToolResult(name, args, f"error: unknown tool {name}", None,
                                   f"I don't have a tool called {name}.")
-            return fn(**{k: v for k, v in args.items() if k in ("demo", "option")})
+            return fn(**{k: v for k, v in args.items() if k in TOOL_ARGS})
         except TypeError as e:   # missing or wrong arguments from the model
             return ToolResult(name, args, f"error: {e}", None, "I didn't get which demo you mean.")
+        except WeatherError as e:
+            return ToolResult(name, args, f"error: {e}", {"type": "error", "message": f"Weather: {e}"},
+                              f"Sorry, I couldn't get the weather: {e}.")
         except Exception as e:  # noqa: BLE001 - a tool failure must not end the conversation
             return ToolResult(name, args, f"error: {e}", {"type": "error", "message": str(e)},
                               f"Something went wrong: {e}")
@@ -161,6 +180,29 @@ class Tools:
         return ToolResult("stop_demo", {"demo": m["id"]}, ("ok: " if r["ok"] else "failed: ") + r["message"],
                           dict(r, type="action", action="stop", title=m["title"]), r["message"])
 
+    def _get_weather(self, location=None):
+        rep = self.weather.report(location)
+        t, w, _ = self.weather.units_of(rep)
+        c = rep["current"]
+        lead = f"It's {c['temp']:.0f}{t} and {c['text']} in {rep['location'].split(',')[0]} right now."
+        md = "\n".join(f"- {d['label']}: {d['text']}, {d['high']:.0f}{t} / {d['low']:.0f}{t}" for d in rep["days"])
+        return ToolResult("get_weather", {"location": location} if location else {},
+                          self.weather.summary(rep), dict(rep, type="weather"), lead, lead + "\n\n" + md)
+
+    def _about_future_electronics(self, question=""):
+        secs = self.knowledge.search(question or "Future Electronics")
+        if not secs:
+            return ToolResult("about_future_electronics", {"question": question},
+                              "no information available", None,
+                              "I don't have information about Future Electronics on this board. "
+                              "See www.futureelectronics.com.")
+        llm = "\n".join(f"[{s['title']}] {s['text']}" for s in secs)
+        first = re.match(r"(.+?[.!?])(\s|$)", secs[0]["text"])
+        lead = first.group(1) if first else secs[0]["text"][:200]
+        return ToolResult("about_future_electronics", {"question": question}, llm,
+                          {"type": "knowledge", "sections": [{"title": s["title"], "text": s["text"]} for s in secs]},
+                          lead, "\n\n".join(f"**{s['title']}**: {s['text']}" for s in secs))
+
     def _install_updates(self):
         if self.last_check and time.monotonic() - self.last_check[0] < UPDATE_CHECK_MAX_AGE \
                 and not self.last_check[1]["error"]:
@@ -191,6 +233,25 @@ _RUN = re.compile(r"\b(run|start|launch|open|play|show|try|fire up|demo it|turn 
 _ASK_ABOUT = re.compile(r"\b(what|tell|describe|explain|how|about|info|which|why|does|difference)\b")
 _STATUS = re.compile(r"\b(running|active|on|up|started|status|state|working|installed)\b")
 _LIST = re.compile(r"\b(demos?|available|installed|list|options|what can (you|i) (do|run|show|try))\b")
+_WEATHER = re.compile(r"\b(weather|temperature|forecast|raining|rain|snowing|snow|sunny|umbrella|degrees|"
+                      r"windy|humid(ity)?|how (cold|hot|warm) is it|is it (cold|hot|warm))\b")
+_PLACE = re.compile(r"\b(?:in|at|for|near|around)\s+([a-z][a-z .,'-]*?)\s*"
+                    r"(?:\b(?:today|tomorrow|tonight|now|right now|this|next|on|later|currently)\b|[?!.]|$)")
+_NOT_PLACE = re.compile(r"^(the )?(today|tomorrow|tonight|now|weekend|week|morning|afternoon|evening|night|moment|day|days|here|"
+                        r"outside|celsius|fahrenheit|general)$")
+_COMPANY = re.compile(r"future electronics|\bfuture\b|\byour company\b|\bwt micro|\bwho (made|built|makes|created) "
+                      r"(you|this|these)|\bdistributor\b|\bfae\b|\bline ?card\b"
+                      r"|\b(quote|quotes|pricing|price|prices|buy|purchase|order|sales (rep|office|team|representative)"
+                      r"|contact (you|someone|sales)|samples?|lead times?)\b")
+
+
+def weather_place(text):
+    """The place a weather question names ("weather in Paris, France tomorrow" -> "paris, france")."""
+    m = _PLACE.search(text.lower())
+    if not m:
+        return None
+    place = m.group(1).strip(" ,.'-")
+    return None if not place or _NOT_PLACE.match(place) else place
 
 
 def route(text, reg):
@@ -198,6 +259,11 @@ def route(text, reg):
     t = text.lower()
     named = [m for m in reg.find_in_text(text) if not m.get("hidden")]
     demo = named[0] if named else None
+    if not demo and _WEATHER.search(t):
+        place = weather_place(text)
+        return "get_weather", ({"location": place} if place else {})
+    if not demo and _COMPANY.search(t) and not _UPDATE_CHECK.search(t):
+        return "about_future_electronics", {"question": text.strip()}
     if _UPDATE_INSTALL.search(t) and not _ASK_ABOUT.search(t.split(" ")[0]):
         return "install_updates", {}
     if _UPDATE_CHECK.search(t) and not (demo and _RUN.search(t)):
@@ -312,11 +378,11 @@ def text_tool_calls(text):
 
 # ---------------------------------------------------------------------------------- agent
 class Agent:
-    def __init__(self, registry, llm, llm_ready=lambda: True):
+    def __init__(self, registry, llm, llm_ready=lambda: True, weather=None, knowledge=None):
         self.reg = registry
         self.llm = llm
         self.llm_ready = llm_ready
-        self.tools = Tools(registry)
+        self.tools = Tools(registry, weather, knowledge)
         self.history = []           # [{"role": "user"|"assistant", "content": str}]
         self.last_facts = ""        # the last tool result, for follow-up questions
         self._stop = False
@@ -333,7 +399,11 @@ class Agent:
         return ("You are the Future Electronics demo assistant on an NXP i.MX95 FRDM board with an "
                 "NXP Ara240 NPU. You are Qwen2.5-7B-Instruct running on the Ara240 itself, with no cloud. "
                 "You help people find, update and run the Ara240 demos:\n" + demos + "\n"
-                "Use the tools for facts; never guess versions, states or demo names. The screen shows "
+                "You can also give the weather (get_weather) and answer questions about Future Electronics "
+                "(about_future_electronics); for buying parts, prices, quotes, samples or contacts, call "
+                "about_future_electronics. "
+                "Use the tools for facts; never guess versions, states, demo names, the weather or facts "
+                "about Future Electronics. The screen shows "
                 "tool results as cards, so don't repeat lists or version numbers: reply in one to three "
                 "short, friendly sentences. Never write URLs no tool gave you, images or code." + facts)
 
@@ -343,6 +413,13 @@ class Agent:
                 "NPU on an NXP i.MX95 board. The screen already shows the tool result to the user. "
                 "Reply to the user in ONE short, friendly sentence (at most 25 words) about it. "
                 "Do not repeat version numbers or lists. No URLs, images or code.")
+
+    def answer_prompt(self):
+        """For a question about Future Electronics: answer it from the tool result only."""
+        return ("You are the Future Electronics demo assistant on an NXP i.MX95 board. Answer the user's "
+                "question about Future Electronics in one to three short sentences, using ONLY the "
+                "information in the tool result. If the answer isn't there, say you don't know and suggest "
+                "www.futureelectronics.com or a Future Electronics sales representative. No other URLs.")
 
     def _budget_messages(self, system, extra):
         """System prompt + as much recent history as fits + extra messages."""
@@ -391,7 +468,8 @@ class Agent:
 
     def _run_tool(self, name, args, emit, call_id=None):
         hints = {"check_updates": "Checking the update feed…", "install_updates": "Checking the update feed…",
-                 "run_demo": "Starting the demo…", "stop_demo": "Stopping the demo…"}
+                 "run_demo": "Starting the demo…", "stop_demo": "Stopping the demo…",
+                 "get_weather": "Checking the weather…"}
         emit("status", hints.get(name, "Looking that up…"))
         print(f"[agent] tool {name}({json.dumps(args)})", flush=True)
         r = self.tools.execute(name, args)
@@ -410,7 +488,8 @@ class Agent:
                 emit("text", r.lead)
                 return r.lead
             msg = ("The AI model isn't ready yet (it may still be loading onto the Ara240). Meanwhile I can "
-                   "tell you which demos are available, check for updates, or start or stop a demo by name.")
+                   "tell you which demos are available, check for updates, start or stop a demo by name, "
+                   "or give you the weather.")
             emit("text", msg)
             return msg
 
@@ -426,8 +505,11 @@ class Agent:
                      {"role": "assistant", "content": "", "tool_calls": [call]},
                      {"role": "tool", "tool_call_id": "call_0", "name": r.name, "content": r.llm[:900]}]
             emit("status", "Thinking on the Ara240…")
-            reply = self._model_turn(self._budget_messages(self.comment_prompt(), extra), None, emit,
-                                     max_tokens=COMMENT_TOKENS)[0]
+            if r.name == "about_future_electronics":
+                prompt, tokens = self.answer_prompt(), ANSWER_TOKENS
+            else:
+                prompt, tokens = self.comment_prompt(), COMMENT_TOKENS
+            reply = self._model_turn(self._budget_messages(prompt, extra), None, emit, max_tokens=tokens)[0]
             if not reply:
                 emit("text", r.lead)
                 reply = r.lead

@@ -5,13 +5,15 @@ import unittest
 from unittest import mock
 
 os.environ["AGENT_START_CHECK_S"] = "0"
-from fakes import DEMOS_D, FakeConnector, FakeSystem, FakeUpdater  # noqa: E402
+from fakes import DEMOS_D, FakeConnector, FakeSystem, FakeUpdater, FakeWeatherService  # noqa: E402
 
 import agent as agent_mod  # noqa: E402
 import registry as registry_mod  # noqa: E402
 from agent import Agent, StreamFilter, clean_text, route, text_tool_calls  # noqa: E402
 from llm_client import Connector  # noqa: E402
 from registry import Registry  # noqa: E402
+from knowledge import Knowledge  # noqa: E402
+from weather import Weather  # noqa: E402
 
 
 def make(installed=None, updater=None, llm_state="ready"):
@@ -19,7 +21,8 @@ def make(installed=None, updater=None, llm_state="ready"):
     reg = Registry(dirs=[DEMOS_D], runner=sysm, updater_module=updater or FakeUpdater())
     fake = FakeConnector(llm_state)
     conn = Connector(fake.url)
-    ag = Agent(reg, conn, llm_ready=lambda: conn.model_state() == "ready")
+    ag = Agent(reg, conn, llm_ready=lambda: conn.model_state() == "ready",
+               weather=Weather(fetch=FakeWeatherService(), default_location="Montreal"))
     return ag, reg, sysm, fake, conn
 
 
@@ -325,3 +328,84 @@ class TestAgent(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWeatherAndCompany(unittest.TestCase):
+    def setUp(self):
+        self.ag, self.reg, self.sysm, self.fake, self.conn = make()
+
+    def tearDown(self):
+        self.fake.close()
+
+    def test_routes(self):
+        cases = {
+            "What's the weather?": ("get_weather", {}),
+            "Will it snow tomorrow?": ("get_weather", {}),
+            "what's the weather in New York today?": ("get_weather", {"location": "new york"}),
+            "How cold is it in Paris, France right now?": ("get_weather", {"location": "paris, france"}),
+            "weather for tomorrow": ("get_weather", {}),
+            "Who founded Future Electronics?": ("about_future_electronics",
+                                                {"question": "Who founded Future Electronics?"}),
+            "How do I get a quote for an i.MX95?": ("about_future_electronics",
+                                                    {"question": "How do I get a quote for an i.MX95?"}),
+            "Run Future Beets": ("run_demo", {"demo": "future-beets"}),
+            "Tell me about Future Depth": ("demo_info", {"demo": "future-depth"}),
+        }
+        for q, want in cases.items():
+            self.assertEqual(route(q, self.reg), want, q)
+
+    def test_weather_report(self):
+        w = Weather(fetch=FakeWeatherService(), default_location="Montreal")
+        rep = w.report()
+        self.assertEqual(rep["location"], "Montreal, Quebec, Canada")
+        self.assertEqual(rep["current"]["text"], "snow")
+        self.assertEqual([d["label"] for d in rep["days"][:2]], ["Today", "Tomorrow"])
+        self.assertEqual(rep["days"][2]["label"], "Thursday")          # 2026-12-17
+        text = w.summary(rep)
+        self.assertIn("-6°C (feels like -13°C), snow", text)
+        self.assertIn("Tomorrow (2026-12-16): overcast, high -2°C", text)
+        self.assertEqual(w.geocode("Paris, Texas")[0], "Paris, Texas, United States")
+        self.assertEqual(w.geocode("Paris")[0], "Paris, Ile-de-France, France")
+
+    def test_weather_question(self):
+        self.fake.replies = ["Bundle up: it's snowy and well below freezing."]
+        reply, shown, cards, _ = collect(self.ag, "What's the weather like?")
+        self.assertEqual(cards[0]["type"], "weather")
+        self.assertEqual(reply, "Bundle up: it's snowy and well below freezing.")
+        self.assertIn("Montreal, Quebec, Canada, now", self.fake.requests[0]["messages"][-1]["content"])
+
+    def test_weather_offline(self):
+        self.ag.tools.weather = Weather(fetch=FakeWeatherService(offline=True))
+        self.fake.replies = ["Sorry, I can't reach the weather service right now."]
+        _, _, cards, _ = collect(self.ag, "Is it raining?")
+        self.assertEqual(cards[0]["type"], "error")
+        self.assertIn("can't be reached", cards[0]["message"])
+        self.ag.tools.weather = Weather(fetch=FakeWeatherService())
+        r = self.ag.tools.execute("get_weather", {"location": "Atlantis"})
+        self.assertIn("couldn't find a place", r.lead)
+
+    def test_knowledge_search(self):
+        k = Knowledge()
+        self.assertEqual(k.search("Who founded Future Electronics?")[0]["title"], "History")
+        self.assertEqual(k.search("Who owns Future Electronics now?")[0]["title"], "WT Microelectronics")
+        self.assertEqual(k.search("Where is the head office?")[0]["title"], "Headquarters and locations")
+        self.assertEqual(k.search("How do I get a quote?")[0]["title"], "Contact")
+        self.assertEqual(k.search("xyzzy")[0]["title"], "Overview")      # nothing matches: the overview
+
+    def test_company_question(self):
+        self.fake.replies = ["Robert G. Miller founded Future Electronics in Montreal in 1968."]
+        reply, shown, cards, _ = collect(self.ag, "Who founded Future Electronics?")
+        self.assertEqual(cards[0]["type"], "knowledge")
+        self.assertEqual(cards[0]["sections"][0]["title"], "History")
+        req = self.fake.requests[0]
+        self.assertIn("ONLY the information in the tool result", req["messages"][0]["content"])
+        self.assertIn("1968", req["messages"][-1]["content"])
+        self.assertEqual(req["max_tokens"], agent_mod.ANSWER_TOKENS)
+        self.assertEqual(reply, "Robert G. Miller founded Future Electronics in Montreal in 1968.")
+
+    def test_company_question_without_model(self):
+        self.fake.state = "loading"
+        reply, _, cards, _ = collect(self.ag, "Where is Future Electronics based?")
+        self.assertEqual(cards[0]["type"], "knowledge")
+        self.assertIn("Pointe-Claire", cards[0]["sections"][0]["text"])
+        self.assertTrue(reply.startswith("Future Electronics has its headquarters"))

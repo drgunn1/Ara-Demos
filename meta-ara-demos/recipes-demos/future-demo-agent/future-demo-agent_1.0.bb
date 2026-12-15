@@ -1,12 +1,14 @@
 SUMMARY = "Future Electronics Ara240 Demo Agent: AI front end for the i.MX95 + NXP Ara240 demos"
 DESCRIPTION = "Qt (PySide6) app for the Weston display: an AI agent, Qwen2.5-7B-Instruct running on the \
 Ara240 through the eIQ AAF Connector, that says which demos of this layer are on the board, checks the \
-update feed (ara-demos-update) to see whether they are up to date, and starts and stops them. The demos \
-it knows are JSON manifests in /usr/share/ara-demos/demos.d (add one per new demo)."
+update feed (ara-demos-update) to see whether they are up to date, and starts and stops them. It also \
+gives the weather (Open-Meteo) and answers questions about Future Electronics from \
+/usr/share/ara-demos/knowledge. The demos it knows are JSON manifests in /usr/share/ara-demos/demos.d \
+(add one per new demo)."
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r1"
+PR = "r2"
 
 LICENSE = "Proprietary"
 LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=6f0ed1882082f8ef55c7b8e937abe98e"
@@ -14,6 +16,7 @@ LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=6f0ed1882082f8ef55c7b8e937abe98e"
 SRC_URI = " \
     file://app \
     file://demos.d \
+    file://knowledge \
     file://future-demo-agent \
     file://future-demo-agent.service \
     file://future-demo-agent.default \
@@ -30,7 +33,7 @@ do_compile[noexec] = "1"
 
 do_install() {
     install -d ${D}${APPDIR}/assets
-    for f in demo_agent.py agent.py gui.py registry.py llm_client.py; do
+    for f in demo_agent.py agent.py gui.py registry.py llm_client.py weather.py knowledge.py; do
         install -m 0644 ${S}/app/$f ${D}${APPDIR}/
     done
     install -m 0644 ${S}/app/assets/future_electronics_logo.svg ${D}${APPDIR}/assets/
@@ -38,6 +41,10 @@ do_install() {
     # the demos the agent knows about (one manifest per demo; see registry.py)
     install -d ${D}${datadir}/ara-demos/demos.d ${D}${sysconfdir}/ara-demos/demos.d
     install -m 0644 ${S}/demos.d/*.json ${D}${datadir}/ara-demos/demos.d/
+
+    # what it knows about Future Electronics (see knowledge.py); local edits go in /etc
+    install -d ${D}${datadir}/ara-demos/knowledge ${D}${sysconfdir}/ara-demos/knowledge
+    install -m 0644 ${S}/knowledge/*.md ${D}${datadir}/ara-demos/knowledge/
 
     install -d ${D}${bindir}
     install -m 0755 ${S}/future-demo-agent ${D}${bindir}/
@@ -51,6 +58,8 @@ FILES:${PN} = " \
     ${APPDIR} \
     ${datadir}/ara-demos/demos.d \
     ${sysconfdir}/ara-demos/demos.d \
+    ${datadir}/ara-demos/knowledge \
+    ${sysconfdir}/ara-demos/knowledge \
     ${bindir}/future-demo-agent \
     ${systemd_system_unitdir}/future-demo-agent.service \
     ${sysconfdir}/default/future-demo-agent \
@@ -64,6 +73,7 @@ SYSTEMD_SERVICE:${PN} = "future-demo-agent.service"
 SYSTEMD_AUTO_ENABLE:${PN} ?= "enable"
 
 # Only the Python standard library and PySide6 from the image: no pip/uv download on the board.
+# ttf-noto-emoji-color (meta-oe): the Noto Color Emoji font, for the weather icons and other emoji.
 # The model (about 10.5 GB) is downloaded once, by bacnet-demo-setup or from the agent's window.
 RDEPENDS:${PN} = " \
     ara-demos-update \
@@ -75,4 +85,5 @@ RDEPENDS:${PN} = " \
     qtbase-plugins \
     qtsvg \
     qtsvg-plugins \
+    ttf-noto-emoji-color \
 "

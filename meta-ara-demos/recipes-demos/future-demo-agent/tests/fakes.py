@@ -146,3 +146,35 @@ class FakeUpdater:
 
     def status(self):
         return {"state": "done", "lines": ["Unpacking future-beets (1.0-r4)"], "message": "Update installed."}
+
+
+class FakeWeatherService:
+    """Open-Meteo's geocoding and forecast answers (a fetch(url) for weather.Weather)."""
+
+    def __init__(self, offline=False):
+        self.offline = offline
+        self.urls = []
+
+    def __call__(self, url, timeout=8):
+        from weather import WeatherError
+        self.urls.append(url)
+        if self.offline:
+            raise WeatherError("the weather service can't be reached (no network)")
+        if "/search?" in url:
+            if "name=Atlantis" in url:
+                return {}
+            return {"results": [
+                {"name": "Paris", "admin1": "Ile-de-France", "country": "France", "country_code": "FR",
+                 "latitude": 48.85, "longitude": 2.35},
+                {"name": "Paris", "admin1": "Texas", "country": "United States", "country_code": "US",
+                 "latitude": 33.66, "longitude": -95.56}]} if "name=Paris" in url else {"results": [
+                {"name": "Montreal", "admin1": "Quebec", "country": "Canada", "country_code": "CA",
+                 "latitude": 45.5, "longitude": -73.57}]}
+        return {"current": {"time": "2026-12-15T14:00", "temperature_2m": -6.4, "apparent_temperature": -12.8,
+                            "relative_humidity_2m": 71, "weather_code": 73, "wind_speed_10m": 21.0,
+                            "precipitation": 0.4, "is_day": 1},
+                "daily": {"time": ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"],
+                          "weather_code": [73, 3, 0, 61], "temperature_2m_max": [-4.0, -2.2, 1.0, 3.5],
+                          "temperature_2m_min": [-11.0, -9.5, -8.0, -1.0], "precipitation_sum": [4.2, 0, 0, 6.1],
+                          "precipitation_probability_max": [90, 20, 0, 75],
+                          "wind_speed_10m_max": [30.0, 18.0, 12.0, 25.0]}}

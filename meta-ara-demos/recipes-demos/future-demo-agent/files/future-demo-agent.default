@@ -6,3 +6,10 @@
 #AGENT_ROUTER=1
 # 0: no model comment after a shortcut; answers come from the tools only (fastest)
 #AGENT_COMMENT=1
+# 1: show Weston's on-screen keyboard when the question box has the focus (touch screens
+# without a keyboard); off by default because it gets in the way of a real keyboard
+#AGENT_VIRTUAL_KEYBOARD=0
+# Weather (from Open-Meteo.com, needs internet): the place used when a question names none, and
+# metric (°C, km/h) or imperial (°F, mph) units
+#AGENT_WEATHER_LOCATION=Montreal
+#AGENT_WEATHER_UNITS=metric

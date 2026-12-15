@@ -489,7 +489,8 @@ class AgentWindow(QWidget):
         v.addWidget(self.scroll, 1)
 
         # quick questions, three to a row (touch screens may have no keyboard)
-        questions = ["What demos are available?", "Are the demos up to date?"]
+        questions = ["What demos are available?", "Are the demos up to date?", "What's the weather?",
+                     "Who is Future Electronics?"]
         questions += [f"Run {m.get('short_title', m['title'])}" for m in self.reg.visible()[:4]]
         for i in range(0, len(questions), 3):
             chips = QHBoxLayout()
@@ -572,6 +573,7 @@ class AgentWindow(QWidget):
         t = Turn(False, "Hi! I'm the **Future Electronics** demo assistant. I'm Qwen2.5-7B-Instruct running on "
                         "the **NXP Ara240** NPU on this i.MX95 board, with no cloud involved.\n\nAsk me "
                         "*what demos are available*, *are the demos up to date?* or *run Future Beets*. "
+                        "I can also tell you the *weather* and answer questions about *Future Electronics*. "
                         "You can also use the buttons.")
         self._add(t)
 
@@ -841,11 +843,57 @@ class AgentWindow(QWidget):
                 row.addWidget(_button(f"Run {c['title']}",
                                       lambda _=False, i=c["id"]: self.direct("run_demo", {"demo": i}), "primary"))
                 v.addLayout(row)
+        elif kind == "weather":
+            self._weather_card(v, c)
+        elif kind == "knowledge":
+            for sec in c["sections"]:
+                v.addWidget(_label(sec["title"], "cardtitle"))
+                v.addWidget(_label(sec["text"], "small"))
+            v.addWidget(_label("From the Future Electronics information on this board.", "hint"))
         elif kind == "error":
             v.addWidget(_label("⚠ " + c.get("message", "error")))
         else:
             return None
         return card
+
+    @staticmethod
+    def _weather_card(v, c):
+        imperial = c.get("units") == "imperial"
+        t, w = ("°F", "mph") if imperial else ("°C", "km/h")
+        cur = c["current"]
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        icon = QLabel(cur["icon"])
+        icon.setStyleSheet("font-size: 58px;")
+        top.addWidget(icon)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        big = QLabel(f"<span style='font-size:38px; font-weight:800; color:white'>{cur['temp']:.0f}{t}</span>"
+                     f"&nbsp;&nbsp;<span style='font-size:22px'>{cur['text'].capitalize()}</span>")
+        big.setTextFormat(Qt.RichText)
+        col.addWidget(big)
+        col.addWidget(_label(f"{c['location']}  ·  feels like {cur['feels']:.0f}{t}  ·  "
+                             f"wind {cur['wind']:.0f} {w}  ·  humidity {cur['humidity']:.0f}%", "small"))
+        top.addLayout(col, 1)
+        v.addLayout(top)
+        days = QHBoxLayout()
+        days.setSpacing(10)
+        for d in c["days"]:
+            box = QFrame()
+            box.setObjectName("tile")
+            b = QVBoxLayout(box)
+            b.setContentsMargins(10, 8, 10, 8)
+            b.setSpacing(2)
+            chance = f" · {d['precip_chance']:.0f}% 💧" if d.get("precip_chance") else ""
+            lab = QLabel(f"<b>{d['label']}</b><br><span style='font-size:32px'>{d['icon']}</span><br>"
+                         f"{d['high']:.0f}{t} / <span style='color:#a9b3b8'>{d['low']:.0f}{t}</span>"
+                         f"<br><span style='color:#a9b3b8; font-size:15px'>{d['text']}{chance}</span>")
+            lab.setTextFormat(Qt.RichText)
+            lab.setAlignment(Qt.AlignCenter)
+            b.addWidget(lab)
+            days.addWidget(box, 1)
+        v.addLayout(days)
+        v.addWidget(_label("Weather data: Open-Meteo.com", "hint"))
 
     def _confirm_install(self, c, card=None):
         """An install needs a tap on Install now: the model can only offer it."""
@@ -990,6 +1038,12 @@ class AgentWindow(QWidget):
 
 
 def run(agent, registry, connector, windowed=False, screenshot=None, shot_after=8.0):
+    if os.environ.get("AGENT_VIRTUAL_KEYBOARD", "0") != "1":
+        # No on-screen keyboard: when a text box has the focus, Qt asks Weston for text input
+        # and Weston shows weston-keyboard, which gets in the way of a real keyboard. An input
+        # method name that doesn't exist gives Qt no input method, so it never asks. (Typing on
+        # a USB keyboard is unaffected.)
+        os.environ["QT_IM_MODULE"] = "none"
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("future-demo-agent")
     f = app.font()

@@ -291,6 +291,20 @@ Depth about 6 s, the network monitor about 45 s. **Cancel** stops the demo; **Ke
 background** goes back to the chat. At start-up the same screen shows while the connector loads
 Qwen2.5-7B onto the Ara240 (**Use the demos meanwhile** skips it).
 
+**Weather.** `get_weather` asks Open-Meteo (free, no API key; the board needs internet) for the current
+weather and a 4-day forecast of a place, shown as a card. Only the place name and its coordinates are
+sent. The place used when a question names none is `AGENT_WEATHER_LOCATION` (default Montreal), and
+`AGENT_WEATHER_UNITS=imperial` gives °F and mph (both in `/etc/default/future-demo-agent`). The icons
+are emoji, drawn with the Noto Color Emoji font (`ttf-noto-emoji-color` from meta-oe, pulled in by the
+package).
+
+**Future Electronics questions.** `about_future_electronics` finds the one or two best-matching sections
+of `files/knowledge/future-electronics.md` (installed to `/usr/share/ara-demos/knowledge/`); the model
+answers from them only (`AGENT_ANSWER_TOKENS`, default 110) and the card shows them. Keep the file
+accurate and add to it: one `## ` section per topic, a few sentences each, with a `Keywords:` line. On a
+board, a file of the same name in `/etc/ara-demos/knowledge/` replaces it and other `*.md` files there
+are added.
+
 **Adding a demo.** Add `recipes-demos/future-demo-agent/files/demos.d/<id>.json` (or drop one in
 `/etc/ara-demos/demos.d/` on a board). The fields are described at the top of `files/app/registry.py`;
 the two existing manifests are examples of a GUI demo and a web demo.

@@ -159,6 +159,10 @@ display with an AI agent, **Qwen2.5-7B-Instruct running on the Ara240** through 
   after a tap on **Install now**
 - *"Run Future Beets on the Neutron NPU"*, *"Start the network monitor"*, *"Stop the weeds demo"*,
   *"What does the BACnet demo do?"*
+- *"What's the weather?"*, *"Will it snow tomorrow in Toronto?"*: current weather and a 4-day forecast
+  from Open-Meteo (needs internet; no API key)
+- *"Who founded Future Electronics?"*, *"How do I get a quote?"*: answered from the Future Electronics
+  information on the board (`/usr/share/ara-demos/knowledge/future-electronics.md`; edit it to add more)
 
 ```mermaid
 flowchart LR
