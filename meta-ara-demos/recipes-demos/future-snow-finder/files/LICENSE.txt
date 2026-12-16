@@ -2,7 +2,7 @@ Snow Finder - i.MX95 + NXP Ara240 AI agent demo
 ===============================================
 
 Application (package future-snow-finder)
-   snow_finder.py, agent.py, gui.py, snow.py, llm_client.py, resorts.json,
+   snow_finder.py, agent.py, gui.py, snow.py, lifts.py, llm_client.py, resorts.json,
    the future-snow-finder launcher, its systemd unit, default settings and
    its Demo Agent manifest.
    Proprietary. All rights reserved by the owner of this layer.
@@ -13,6 +13,13 @@ Application (package future-snow-finder)
 Snow and weather data are fetched at run time from Open-Meteo.com (CC BY 4.0;
 free for non-commercial use, see https://open-meteo.com/en/terms). A commercial
 deployment needs an Open-Meteo API subscription.
+
+Whether a resort is open (lift status) is fetched at run time from LiftRadar
+(https://liftradar.eu, CC BY 4.0, credited on screen; LiftRadar asks commercial
+users to get in touch) and, only if SNOW_STATUSLIVE=1 is set, from status.live
+(https://status.live: free for personal and non-commercial use only; commercial
+use, including a company's internal tools and AI assistants, needs a licence,
+see https://status.live/terms).
 
 The AI model it talks to (Qwen2.5-7B-Instruct compiled for the Ara240, downloaded
 on the board from nxp/Qwen2.5-7B-Instruct-Ara240) is not part of this package and

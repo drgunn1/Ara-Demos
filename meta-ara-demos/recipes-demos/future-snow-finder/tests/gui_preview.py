@@ -3,6 +3,7 @@
   QT_QPA_PLATFORM=offscreen python3 tests/gui_preview.py out.png      # screenshot after a short chat
   python3 tests/gui_preview.py                                         # in a window, to click around
 """
+import os
 import sys
 
 from fakes import NOW, FakeConnector, FakeOpenMeteo  # noqa: E402
@@ -31,8 +32,8 @@ conn.model_downloaded = lambda: True
 app = QApplication([])
 w = gui.SnowWindow(Agent(snow, conn), snow, conn, windowed=True)
 w.resize(1920, 1080)
-QTimer.singleShot(3000, lambda: w.send("Where's the best powder right now?"))
-QTimer.singleShot(5500, lambda: w.send("How are conditions at Whistler?"))
+QTimer.singleShot(3000, lambda: w.send(os.environ.get("PREVIEW_Q1", "Where's the best powder right now?")))
+QTimer.singleShot(5500, lambda: w.send(os.environ.get("PREVIEW_Q2", "How are conditions at Whistler?")))
 if shot:
     QTimer.singleShot(9000, lambda: (w.grab().save(shot), print("saved", shot), app.quit()))
 app.exec()

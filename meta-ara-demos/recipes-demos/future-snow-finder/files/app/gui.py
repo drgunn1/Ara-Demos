@@ -9,6 +9,7 @@ Header: the model's state on the Ara240 (loading / ready / offline) and its spee
 """
 import os
 import threading
+import datetime as dt
 import time
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -182,6 +183,25 @@ class Turn(QWidget):
         self.hint.setVisible(bool(text))
 
 
+OPEN_GREEN, CLOSED_RED, GREY = "#5fd38d", "#ff8a80", "#a5b4bd"
+
+
+def lift_badge(lifts, long=False):
+    """Rich text: is the resort open? From the live lift report, or the seasonal estimate."""
+    lifts = lifts or {}
+    state = lifts.get("state")
+    if state == "open":
+        n = (f" · {lifts['open']}/{lifts['total']} lifts" if lifts.get("total")
+             else f" · {lifts['open']} lifts" if lifts.get("open") else "")
+        return f"<span style='color:{OPEN_GREEN}; font-weight:800'>● Open</span><span style='color:{GREY}'>{n}</span>"
+    if state == "closed":
+        return f"<span style='color:{CLOSED_RED}; font-weight:800'>● Closed</span>"
+    if not long:
+        return ""
+    usual = "usually open" if lifts.get("usually_open") else "usually closed"
+    return f"<span style='color:{GREY}; font-weight:800'>● No live lift report</span><span style='color:{GREY}'> · {usual} now</span>"
+
+
 class Card(QFrame):
     def __init__(self):
         super().__init__()
@@ -210,12 +230,21 @@ class RankRow(QFrame):
         mid = QVBoxLayout()
         mid.setSpacing(4)
         self.name = _label("", "cardtitle", wrap=False)
+        self.badge = QLabel("")
+        self.badge.setTextFormat(Qt.RichText)
+        self.badge.setStyleSheet("font-size:16px")
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        head.addWidget(self.name)
+        head.addWidget(self.badge)
+        head.addStretch(1)
         self.where = _label("", "small", wrap=False)
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(12)
-        for w in (self.name, self.where, self.bar):
+        mid.addLayout(head)
+        for w in (self.where, self.bar):
             mid.addWidget(w)
         lay.addLayout(mid, 1)
         right = QVBoxLayout()
@@ -236,6 +265,7 @@ class RankRow(QFrame):
     def show_row(self, r, value, best, u):
         self.resort = r["name"]
         self.name.setText(r["name"])
+        self.badge.setText(lift_badge(r.get("lifts")))
         self.where.setText(f"{r['country']} · {r['area']} · {_elev(u, r)}" if r.get("area")
                            else f"{r['country']} · {_elev(u, r)}")
         self.bar.setValue(int(1000 * (value or 0) / best) if best > 0 else 0)
@@ -330,8 +360,10 @@ class Leaderboard(QFrame):
             n = sum(1 for r in self.snow.rows if r["in_season"])
             when = time.strftime("%H:%M", time.localtime(self.snow.updated))
             note = f" · last refresh failed: {self.error}" if self.error else ""
+            lift_src = " and ".join(x for x, on in (("LiftRadar.eu (CC BY 4.0)", self.snow.lifts.use_liftradar),
+                                                    ("status.live", self.snow.lifts.use_statuslive)) if on)
             self.status.setText(f"Updated {when} · {n} resorts in season checked · Weather-model data from "
-                                f"Open-Meteo.com{note}")
+                                f"Open-Meteo.com" + (f" · lift status: {lift_src}" if lift_src else "") + note)
 
 
 # ------------------------------------------------------------------------------------ window
@@ -565,10 +597,13 @@ class SnowWindow(QWidget):
 
     def _top_card(self, v, c):
         u = self.snow.units
-        v.addWidget(_label(f"Most new snow {PERIODS[c['period']]}: {REGIONS[c['region']]}", "cardtitle"))
+        v.addWidget(_label(f"Most new snow {PERIODS[c['period']]}: {REGIONS[c['region']]}"
+                           + (", open resorts" if c.get("open_only") else ""), "cardtitle"))
         for i, r in enumerate(c["rows"], 1):
             row = QHBoxLayout()
-            lab = QLabel(f"<b>{i}. {r['name']}</b> <span style='color:#a5b4bd'>{r['country']}</span>")
+            badge = lift_badge(r.get("lifts"))
+            lab = QLabel(f"<b>{i}. {r['name']}</b> <span style='color:#a5b4bd'>{r['country']}</span>"
+                         + (f"&nbsp;&nbsp;{badge}" if badge else ""))
             lab.setTextFormat(Qt.RichText)
             row.addWidget(lab, 1)
             amt = _label(u.snow(r[c["period"]]), wrap=False)
@@ -585,7 +620,17 @@ class SnowWindow(QWidget):
         if c.get("geocoded"):
             v.addWidget(_label("Not in my list of ski resorts: this is the weather at the place of that name "
                                f"({c['lat']:.2f}, {c['lon']:.2f}). Check it's the right one.", "hint"))
-        if not c.get("in_season"):
+        lifts = c.get("lifts")
+        if lifts:
+            status = QLabel(f"<span style='font-size:20px'>{lift_badge(lifts, long=True)}</span>")
+            status.setTextFormat(Qt.RichText)
+            v.addWidget(status)
+            if not lifts.get("estimate"):
+                when = _local_hm(lifts.get("as_of"))
+                v.addWidget(_label((f"Lift report from {when} · " if when else "") + lifts.get("credit", ""), "hint"))
+            if lifts.get("summer"):
+                v.addWidget(_label("Outside the ski season: these may be summer lifts.", "hint"))
+        elif not c.get("in_season"):
             v.addWidget(_label("Usually closed at this time of year.", "hint"))
         stats = QHBoxLayout()
         stats.setSpacing(8)
@@ -623,8 +668,8 @@ class SnowWindow(QWidget):
             b.addWidget(lab)
             days.addWidget(box, 1)
         v.addLayout(days)
-        v.addWidget(_label("Weather-model data from Open-Meteo.com at the resort's elevation, not the resort's own "
-                           "report: check lifts and grooming with the resort.", "hint"))
+        v.addWidget(_label("Snow and weather: weather-model data from Open-Meteo.com at the resort's elevation, not "
+                           "the resort's own report. Check lifts and grooming with the resort before you go.", "hint"))
 
     # -- the AI model's state -------------------------------------------------------------
     def _watch_llm(self):
@@ -688,3 +733,15 @@ def run(agent, snow, connector, windowed=False, screenshot=None, shot_after=10.0
             app.quit()
         QTimer.singleShot(int(shot_after * 1000), shot)
     return app.exec()
+
+
+def _local_hm(iso):
+    """'14:05' (or 'Tue 14:05' if not today) in this board's time, from an ISO time."""
+    if not iso:
+        return ""
+    try:
+        t = dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone()
+    except ValueError:
+        return ""
+    today = dt.datetime.now().astimezone().date()
+    return t.strftime("%H:%M") if t.date() == today else t.strftime("%a %H:%M")

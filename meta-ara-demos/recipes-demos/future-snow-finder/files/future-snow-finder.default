@@ -15,3 +15,8 @@
 #SNOW_COMMENT=1
 # 1: show Weston's on-screen keyboard when the question box has the focus (touch screens)
 #SNOW_VIRTUAL_KEYBOARD=0
+# Is the resort open? Live lift status. LiftRadar (Europe, CC BY 4.0) is on; 0 turns it off.
+#SNOW_LIFTRADAR=1
+# 1: also use status.live (North America, Japan, Australia and more). Its terms allow personal
+# and non-commercial use only: a company demo needs a licence first (https://status.live/terms).
+#SNOW_STATUSLIVE=0

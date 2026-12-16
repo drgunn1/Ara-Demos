@@ -13,9 +13,11 @@ from snow import SnowData, SnowError, in_season, load_resorts, norm
 WHISTLER, ZERMATT, NISEKO, THREDBO = 50.115, 46.02, 42.86, -36.505
 
 
-def make_snow(storms=None, offline=False, units="metric"):
-    om = FakeOpenMeteo(storms or {}, offline=offline)
-    return SnowData(fetch=om, units=units, clock=lambda: NOW), om
+def make_snow(storms=None, offline=False, units="metric", lifts=None, statuslive=None):
+    om = FakeOpenMeteo(storms or {}, offline=offline, lifts=lifts, statuslive=statuslive)
+    snow = SnowData(fetch=om, units=units, clock=lambda: NOW)
+    snow.lifts.use_liftradar, snow.lifts.use_statuslive = True, statuslive is not None
+    return snow, om
 
 
 class Collector:
@@ -62,7 +64,9 @@ class SnowDataTest(unittest.TestCase):
         snow, om = make_snow({WHISTLER: 18, ZERMATT: 30, NISEKO: 6, THREDBO: 40})
         rows = snow.scan()
         self.assertEqual(len(rows), len(snow.resorts))
-        self.assertEqual(len(om.urls), -(-len(snow.resorts) // 50))     # bulk requests of 50
+        forecast = [u for u in om.urls if "liftradar" not in u]
+        self.assertEqual(len(forecast), -(-len(snow.resorts) // 50))     # bulk requests of 50
+        self.assertEqual(len(om.urls) - len(forecast), 1)                # one lift-status index for all
         top = snow.top("world", "last_24h", 5)
         # Thredbo got the most but is closed in December
         self.assertEqual([r["name"] for r in top[:3]], ["Zermatt", "Whistler Blackcomb", "Niseko United"])
@@ -248,3 +252,87 @@ class AgentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiftStatusTest(unittest.TestCase):
+    LIFTS = {"Zermatt": ("open", 20, 36, 2), "Verbier": ("closed", 0, 30, 3), "Ischgl": ("open", 30, 45, 60)}
+
+    def test_liftradar(self):
+        snow, om = make_snow({ZERMATT: 10}, lifts=self.LIFTS)
+        z = snow.lifts.status(snow.lookup("Zermatt"))
+        self.assertEqual((z["state"], z["open"], z["total"], z["source"]), ("open", 20, 36, "LiftRadar"))
+        self.assertIn("20 of 36 lifts", z["text"])
+        self.assertIn("LiftRadar", z["credit"])
+        self.assertIn("example-resort.test", z["credit"])
+        self.assertEqual(snow.lifts.status(snow.lookup("Verbier"))["state"], "closed")
+        old = snow.lifts.status(snow.lookup("Ischgl"))         # a 60-hour-old report is not trusted
+        self.assertEqual((old["state"], old["estimate"]), ("unknown", True))
+        w = snow.lifts.status(snow.lookup("Whistler"))         # not covered: the seasonal estimate
+        self.assertEqual(w["state"], "unknown")
+        self.assertTrue(w["usually_open"])
+        self.assertIn("usually open", w["text"])
+        n = len(om.urls)
+        snow.lifts.status(snow.lookup("Zermatt"))
+        self.assertEqual(len(om.urls), n)                     # the index is read once an hour at most
+
+    def test_statuslive_off_unless_enabled(self):
+        snow, om = make_snow(lifts=self.LIFTS)
+        self.assertEqual(snow.lifts.status(snow.lookup("Whistler"))["state"], "unknown")
+        self.assertFalse(any("status.live" in u for u in om.urls))
+
+    def test_statuslive(self):
+        snow, om = make_snow(statuslive={"Whistler Blackcomb": (16, 28), "Vail": (0, 31)})
+        w = snow.lifts.status(snow.lookup("Whistler"))
+        self.assertEqual((w["state"], w["open"], w["source"]), ("open", 16, "status.live"))
+        v = snow.lifts.status(snow.lookup("Vail"), detail=True)
+        self.assertEqual((v["state"], v["total"]), ("closed", 31))
+
+    def test_pinned_ids(self):
+        snow, _ = make_snow()
+        r = dict(snow.lookup("Verbier"), liftradar="xx/zermatt")
+        e = snow.lifts._match("liftradar", r, [{"id": "zermatt", "country": "xx", "name": "Zermatt"},
+                                              {"id": "verbier", "country": "xx", "name": "Verbier",
+                                               "location": {"lat": r["lat"], "lon": r["lon"]}}])
+        self.assertEqual(e["id"], "zermatt")
+        self.assertIsNone(snow.lifts._match("liftradar", dict(r, id="x", liftradar=False),
+                                            [{"id": "verbier", "name": "Verbier",
+                                              "location": {"lat": r["lat"], "lon": r["lon"]}}]))
+
+    def test_scan_and_top(self):
+        snow, _ = make_snow({ZERMATT: 10, 46.096: 20}, lifts=self.LIFTS)    # Verbier gets more snow, but is closed
+        snow.scan()
+        top = snow.top("europe", "last_24h", 5)
+        self.assertEqual(top[0]["name"], "Verbier")
+        self.assertEqual(top[0]["lifts"]["state"], "closed")
+        top_open = snow.top("europe", "last_24h", 5, open_only=True)
+        self.assertEqual(top_open[0]["name"], "Zermatt")
+        self.assertIn("Zermatt (Switzerland, open)", snow.top_text(top_open, "europe", "last_24h"))
+
+    def test_report_and_router(self):
+        snow, _ = make_snow({ZERMATT: 10}, lifts=self.LIFTS)
+        rep = snow.report("Zermatt")
+        self.assertEqual(rep["lifts"]["state"], "open")
+        self.assertIn("Open? Zermatt is open", snow.report_text(rep))
+        r = lambda t: route(t, snow)       # noqa: E731
+        self.assertEqual(r("Is Zermatt open?"), [("resort_report", {"resort": "Zermatt", "focus": "open"})])
+        self.assertEqual(r("are the lifts running at Whistler today?"),
+                         [("resort_report", {"resort": "Whistler Blackcomb", "focus": "open"})])
+        self.assertEqual(r("is mont garceau open yet?"), [("resort_report", {"resort": "mont garceau", "focus": "open"})])
+        self.assertEqual(r("Which resorts are open in Europe?"),
+                         [("top_resorts", {"region": "europe", "period": "last_24h", "open_only": True})])
+        self.assertEqual(r("is anywhere open?"),
+                         [("top_resorts", {"region": "world", "period": "last_24h", "open_only": True})])
+        self.assertEqual(r("How are conditions at Whistler?"), [("resort_report", {"resort": "Whistler Blackcomb"})])
+
+    def test_agent_open_answer(self):
+        snow, _ = make_snow({ZERMATT: 10}, lifts=self.LIFTS)
+        a = Agent(snow, Connector("http://127.0.0.1:9"))          # no model: the router answers alone
+        a.llm_ready = lambda: False
+        out = Collector()
+        reply = a.ask("Is Verbier open?", out)
+        self.assertTrue(reply.startswith("Verbier is closed"), reply)
+        self.assertEqual(out.kinds("card")[0]["lifts"]["state"], "closed")
+        reply = a.ask("Is Whistler open?", Collector())
+        self.assertIn("No live lift report", reply)
+        reply = a.ask("which resorts are open in europe?", Collector())
+        self.assertIn("1 of the 2 resorts with a live lift report", reply)

@@ -85,8 +85,13 @@ class FakeOpenMeteo:
     each place, where storm comes from self.storms by latitude (default: 0), so tests choose who
     got snow. Geocoding knows a few places."""
 
-    def __init__(self, storms=None, offline=False, now=NOW):
+    def __init__(self, storms=None, offline=False, now=NOW, lifts=None, statuslive=None):
         self.storms = storms or {}      # {round(lat, 3): hours of 1 cm/h snow before now}
+        # LiftRadar's index: {resort name: (status, lifts open, lifts total, hours ago)}
+        self.lifts = lifts or {}
+        # status.live: {resort name: (lifts open, lifts total)}; 0 open: on the list, not open
+        self.statuslive = statuslive or {}
+        self.now = now
         self.offline = offline
         self.urls = []
         self.now_h = dt.datetime.fromtimestamp(now, dt.timezone.utc).replace(tzinfo=None, minute=0,
@@ -98,6 +103,10 @@ class FakeOpenMeteo:
         if self.offline:
             raise SnowError("the snow data service can't be reached (no network)")
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        if "liftradar" in url:
+            return self._liftradar()
+        if "status.live" in url:
+            return self._statuslive(url)
         if "/search" in url:
             return self._geocode(q["name"])
         lats = [float(x) for x in q["latitude"].split(",")]
@@ -141,3 +150,45 @@ class FakeOpenMeteo:
                         "latitude": 50.84, "longitude": 0.47, "elevation": 10.0}],
         }
         return {"results": places[name.lower()]} if name.lower() in places else {}
+
+
+def _resort(name):
+    from snow import load_resorts
+    return next(r for r in load_resorts() if r["name"] == name)
+
+
+def _iso(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat()
+
+
+def _liftradar(self):
+    out = []
+    for name, (status, n_open, total, hours) in self.lifts.items():
+        r = _resort(name)
+        country, rid = (r.get("liftradar") or "xx/" + r["id"].replace(" ", "-")).split("/")
+        out.append({"id": rid, "country": country, "name": r["name"], "aliases": [],
+                    "location": {"lat": r["lat"] + 0.01, "lon": r["lon"]}, "status": status,
+                    "checked_at": _iso(self.now - hours * 3600), "lifts": {"open": n_open, "total": total},
+                    "source_details": {"conditions": [{"url": "https://www.example-resort.test/lifts",
+                                                       "attribution_required": True}]}})
+    return {"generated_at": _iso(self.now), "resorts": out}
+
+
+def _statuslive(self, url):
+    rs = {name: _resort(name) for name in self.statuslive}
+    ids = {name: r["id"].replace(" ", "-") for name, r in rs.items()}
+    if url.endswith("/ski/resorts"):
+        return {"resorts": [{"id": ids[n], "name": n, "location": {"lat": r["lat"], "lon": r["lon"]}}
+                            for n, r in rs.items()]}
+    if url.endswith("/ski/open"):
+        return {"resorts": [{"id": ids[n], "name": n, "lifts_open": o, "lifts_total": t, "as_of": _iso(self.now - 600)}
+                            for n, (o, t) in self.statuslive.items() if o]}
+    rid = url.rsplit("/", 1)[-1]
+    n = next(n for n in ids if ids[n] == rid)
+    o, t = self.statuslive[n]
+    return {"lifts": {"state": "reported", "stale": False, "as_of": _iso(self.now - 600),
+                      "counts": {"open": o, "total": t}}}
+
+
+FakeOpenMeteo._liftradar = _liftradar
+FakeOpenMeteo._statuslive = _statuslive

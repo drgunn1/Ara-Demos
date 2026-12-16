@@ -29,6 +29,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from lifts import LiftStatus
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESORTS_FILE = os.environ.get("SNOW_RESORTS", os.path.join(HERE, "resorts.json"))
 RESORTS_EXTRA = os.environ.get("SNOW_RESORTS_EXTRA", "/etc/future-snow-finder/resorts.json")
@@ -173,6 +175,11 @@ class SnowData:
         self.errors = []
         self._reports = {}
         self._lock = threading.Lock()   # the window's refresh and the agent may scan at once
+        # is it open? live lift status (LiftRadar; status.live if enabled), see lifts.py
+        self.lifts = LiftStatus(self._fetch_any, norm, in_season, clock=clock)
+
+    def _fetch_any(self, url):
+        return self.fetch(url)
 
     # ------------------------------------------------------------------ network
     @staticmethod
@@ -263,6 +270,7 @@ class SnowData:
                     "next_48h": self._sum(times, snow, now_h, now_h + dt.timedelta(hours=48)),
                     "depth": depth_now, "temp": cur.get("temperature_2m"), "wind": cur.get("wind_speed_10m"),
                     "text": text, "icon": icon, "in_season": in_season(r, month),
+                    "lifts": self.lifts.status(r, month),
                 })
         if rows or not self.rows:
             self.rows = rows
@@ -272,9 +280,10 @@ class SnowData:
             raise SnowError(errors[0])
         return self.rows
 
-    def top(self, region="world", period="last_24h", n=5, include_closed=False):
+    def top(self, region="world", period="last_24h", n=5, include_closed=False, open_only=False):
         """The n resorts with the most snow in the period (in-season resorts only, unless
-        include_closed), deepest snowpack first on a tie."""
+        include_closed; with open_only, only those whose lifts are reported running, in season or
+        not), deepest snowpack first on a tie."""
         region = region if region in REGIONS else "world"
         period = period if period in PERIODS else "last_24h"
 
@@ -284,7 +293,11 @@ class SnowData:
             if region == "southern":
                 return r["lat"] < 0
             return r["region"] == region
-        rows = [r for r in self.rows if wanted(r) and r[period] is not None and (include_closed or r["in_season"])]
+        if open_only:
+            rows = [r for r in self.rows if wanted(r) and r[period] is not None
+                    and (r.get("lifts") or {}).get("state") == "open"]
+        else:
+            rows = [r for r in self.rows if wanted(r) and r[period] is not None and (include_closed or r["in_season"])]
         rows.sort(key=lambda r: (-(r[period] or 0), -(r["depth"] or 0)))
         return rows[:n]
 
@@ -437,6 +450,7 @@ class SnowData:
                     "temp_top": (top.get("current") or {}).get("temperature_2m"),
                     "wind": cur.get("wind_speed_10m"), "gusts": cur.get("wind_gusts_10m")},
             "days": days[:4],
+            "lifts": self.lifts.status(r, now_h.month, detail=True),
         }
         self._reports[key] = (self.clock(), rep)
         return rep
@@ -452,22 +466,34 @@ class SnowData:
                 else u.height(rep["base"]))
         temps = (f"{u.temp(n['temp_top'])} at the top, {u.temp(n['temp_base'])} at the base"
                  if rep["top"] > rep["base"] else u.temp(n["temp"]))
+        lifts = rep.get("lifts") or {}
         lines = [f"{rep['name']} ({self.where(rep)}), {elev}"
-                 + ("" if rep["in_season"] else ", usually closed this month") + ".",
-                 f"New snow: last 24 h {u.snow(rep['last_24h'])}, last 72 h {u.snow(rep['last_72h'])}, "
-                 f"last 7 days {u.snow(rep['last_7d'])}. Snow depth {u.depth(rep['depth'])}.",
-                 f"Now: {n['text']}, {temps}, wind {u.wind(n['wind'])} (gusts {u.wind(n['gusts'])}), "
-                 f"freezing level {u.height(rep['freezing_level'])}."]
+                 + ("" if rep["in_season"] or lifts.get("text") else ", usually closed this month") + "."]
+        if lifts.get("text"):
+            lines.append("Open? " + ("No live lift report; usually " + ("open" if lifts.get("usually_open")
+                                                                        else "closed") + " this month."
+                                     if lifts.get("estimate") else lifts["text"]))
+        lines += [f"New snow: last 24 h {u.snow(rep['last_24h'])}, last 72 h {u.snow(rep['last_72h'])}, "
+                  f"last 7 days {u.snow(rep['last_7d'])}. Snow depth {u.depth(rep['depth'])}.",
+                  f"Now: {n['text']}, {temps}, wind {u.wind(n['wind'])} (gusts {u.wind(n['gusts'])}), "
+                  f"freezing level {u.height(rep['freezing_level'])}."]
         for d in rep["days"]:
             lines.append(f"{d['label']}: {d['text']}, snow {u.snow(d['snow'])}, "
                          f"{u.temp(d['low'])} to {u.temp(d['high'])}.")
         return "\n".join(lines)
 
-    def top_text(self, rows, region, period):
+    def top_text(self, rows, region, period, open_only=False):
         u = self.units
         if not rows:
             return f"no data for {REGIONS.get(region, region)}"
-        head = f"Most new snow {PERIODS[period]} in {REGIONS[region]} (in-season resorts):"
+        head = (f"Most new snow {PERIODS[period]} in {REGIONS[region]} "
+                f"({'resorts reported open' if open_only else 'in-season resorts'}):")
         return head + "\n" + "\n".join(
-            f"{i}. {r['name']} ({r['country']}): {u.snow(r[period])}, depth {u.depth(r['depth'])}, "
+            f"{i}. {r['name']} ({r['country']}{_open_tag(r)}): {u.snow(r[period])}, depth {u.depth(r['depth'])}, "
             f"{r['text']}, {u.temp(r['temp'])}" for i, r in enumerate(rows, 1))
+
+
+def _open_tag(row):
+    """", open" / ", closed" for the model, from the live lift status (nothing if unknown)."""
+    state = (row.get("lifts") or {}).get("state")
+    return f", {state}" if state in ("open", "closed") else ""

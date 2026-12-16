@@ -7,10 +7,10 @@ Also listed in the Demo Agent (/usr/share/ara-demos/demos.d), which can start it
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r0"
+PR = "r1"
 
 LICENSE = "Proprietary"
-LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=e874b76fa17d617308c2f9559a397f8e"
+LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=2468473a92025b23945b42ac64ca5614"
 
 SRC_URI = " \
     file://app \
@@ -31,7 +31,7 @@ do_compile[noexec] = "1"
 
 do_install() {
     install -d ${D}${APPDIR}/assets
-    for f in snow_finder.py agent.py gui.py snow.py llm_client.py resorts.json; do
+    for f in snow_finder.py agent.py gui.py snow.py lifts.py llm_client.py resorts.json; do
         install -m 0644 ${S}/app/$f ${D}${APPDIR}/
     done
     install -m 0644 ${S}/app/assets/future_electronics_logo.svg ${D}${APPDIR}/assets/

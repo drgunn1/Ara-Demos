@@ -26,7 +26,9 @@ def print_top(snow, rows, region, period):
     u = snow.units
     print(f"Most new snow {PERIODS[period]} in {REGIONS[region]}:")
     for i, r in enumerate(rows, 1):
-        print(f"  {i}. {r['name']:<28} {r['country']:<14} {u.snow(r[period]):>8}   depth {u.depth(r['depth']):>7}"
+        lift = (r.get('lifts') or {}).get('state')
+        lift = lift if lift in ('open', 'closed') else ''
+        print(f"  {i}. {r['name']:<28} {r['country']:<14} {u.snow(r[period]):>8}   depth {u.depth(r['depth']):>7}   {lift:<6}"
               f"   {u.temp(r['temp']):>5} {r['text']}")
 
 
