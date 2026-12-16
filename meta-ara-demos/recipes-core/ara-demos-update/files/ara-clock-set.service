@@ -1,0 +1,17 @@
+# Internet time before the AI model loads: see /usr/sbin/ara-clock-set. Without a network link it
+# returns at once; it never takes more than about 40 s.
+[Unit]
+Description=Set the clock from internet time before the Ara240 model loads
+After=connman.service systemd-networkd.service
+# Not Before=eiq-aaf-connector: its slow start-up (about 30 s) can overlap this. The model load
+# can't begin before the Ara240 is initialized (about 50 s), and this is done by then.
+Before=ntpd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/ara-clock-set
+RemainAfterExit=yes
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

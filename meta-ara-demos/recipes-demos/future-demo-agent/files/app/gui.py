@@ -14,7 +14,7 @@ import threading
 import time
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtSvgWidgets import QSvgWidget
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QScrollArea,
@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (
 
 from agent import needs_controller
 from bluetooth import PAIRING_HELP
-from llm_client import LLM_DIR, MODEL_REPO
+from llm_client import LLM_DIR, MODEL_REPO, LoadWatchdog
+from stocks import Stocks
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGO = os.path.join(HERE, "assets", "future_electronics_logo.svg")
@@ -180,6 +181,42 @@ class Turn(QWidget):
         self.cards.addWidget(w)
 
 
+class Sparkline(QWidget):
+    """A small line chart of a price over the past month."""
+
+    def __init__(self, values, color, parent=None):
+        super().__init__(parent)
+        self.values, self.color = values, QColor(color)
+        self.setMinimumHeight(54)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def paintEvent(self, _):
+        v = self.values
+        if len(v) < 2:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h, pad = self.width(), self.height(), 4
+        lo, hi = min(v), max(v)
+        span = (hi - lo) or 1
+        pts = [(pad + i * (w - 2 * pad) / (len(v) - 1), pad + (hi - x) * (h - 2 * pad) / span)
+               for i, x in enumerate(v)]
+        line = QPainterPath()
+        line.moveTo(*pts[0])
+        for x, y in pts[1:]:
+            line.lineTo(x, y)
+        fill = QPainterPath(line)
+        fill.lineTo(pts[-1][0], h)
+        fill.lineTo(pts[0][0], h)
+        fill.closeSubpath()
+        c = QColor(self.color)
+        c.setAlpha(40)
+        p.fillPath(fill, c)
+        p.setPen(QPen(self.color, 2.5))
+        p.drawPath(line)
+        p.end()
+
+
 class Card(QFrame):
     def __init__(self):
         super().__init__()
@@ -206,6 +243,8 @@ class LoadingScreen(QFrame):
         self.kind = None             # "demo" / "model" / None (hidden)
         self.demo = None
         self.started_at = None       # time.time() the load began (None: waiting for the start)
+        self.t0 = None               # the same moment on the monotonic clock, for timing: ntpd may
+                                     # step the wall clock by weeks during a load at boot
         self.expected = 10.0
         self.done = False
         self.on_cancel = None
@@ -299,9 +338,10 @@ class LoadingScreen(QFrame):
     def demo_started(self, started_at):
         if self.kind == "demo" and self.started_at is None:
             self.started_at = started_at or time.time()
+            self.t0 = time.monotonic() - max(0.0, time.time() - self.started_at)
 
     def open_model(self, step):
-        self.demo, self.started_at = None, time.time()
+        self.demo, self.started_at, self.t0 = None, time.time(), time.monotonic()
         self.on_cancel = self.on_background = None
         job = self._open("model", "Starting the Ara240 Demo Agent",
                          "Loading the AI assistant, Qwen2.5-7B-Instruct, onto the NXP Ara240.",
@@ -360,7 +400,7 @@ class LoadingScreen(QFrame):
     def _tick(self):
         if not self.kind or self.done:
             return
-        elapsed = time.time() - self.started_at if self.started_at else 0.0
+        elapsed = time.monotonic() - self.t0 if self.started_at and self.t0 is not None else 0.0
         self.bar.setValue(max(self.bar.value(), int(1000 * self.progress(elapsed))))
         if elapsed >= 1:
             usual = f"usually about {self.expected:.0f} s" if self.expected < 120 else \
@@ -681,7 +721,7 @@ class AgentWindow(QWidget):
         if e.type() == QEvent.ActivationChange and not self.isActiveWindow():
             ld = self.loading
             if ld.kind == "demo" and ld.started_at and ld.demo["kind"] == "gui" \
-                    and time.time() - ld.started_at > 0.5:
+                    and time.monotonic() - ld.t0 > 0.5:
                 ld.finish(f"{ld.demo['title']} is on the display.", 600)
 
     # -- layout ---------------------------------------------------------------------------
@@ -734,8 +774,8 @@ class AgentWindow(QWidget):
 
         # quick questions, three to a row (touch screens may have no keyboard)
         questions = ["What demos are available?", "Are the demos up to date?", "What's the weather?",
-                     "What's in the news?", "Who is Future Electronics?"]
-        questions += [f"Run {m.get('short_title', m['title'])}" for m in self.reg.visible()[:4]]
+                     "What's in the news?", "How's the stock market?", "Who is Future Electronics?"]
+        questions += [f"Run {m.get('short_title', m['title'])}" for m in self.reg.visible()[:3]]
         for i in range(0, len(questions), 3):
             chips = QHBoxLayout()
             chips.setSpacing(10)
@@ -830,7 +870,7 @@ class AgentWindow(QWidget):
         t = Turn(False, "Hi! I'm the **Future Electronics** demo assistant. I'm Qwen2.5-7B-Instruct running on "
                         "the **NXP Ara240** NPU on this i.MX95 board, with no cloud involved.\n\nAsk me "
                         "*what demos are available*, *are the demos up to date?* or *run Future Beets*. "
-                        "I can also tell you the *weather* and the *latest news*, answer questions about *Future Electronics* "
+                        "I can also tell you the *weather*, the *latest news* and *stock prices*, answer questions about *Future Electronics* "
                         "and *pair a game controller* over Bluetooth. "
                         "You can also use the buttons.")
         self._add(t)
@@ -974,13 +1014,14 @@ class AgentWindow(QWidget):
         """Watch a demo load (thread): its log line, web page or service state, once a second."""
         expected = self.reg.load_seconds(m)
         limit = max(4 * expected, expected + 60)
+        t0 = time.monotonic() - max(0.0, time.time() - started_at)
         while self.loading.job == job:
             try:
                 state, msg = self.reg.load_check(m, started_at)
             except Exception as e:  # noqa: BLE001
                 print(f"[gui] load check failed: {e}", flush=True)
                 state, msg = "loading", ""
-            if state == "loading" and time.time() - started_at > limit:
+            if state == "loading" and time.monotonic() - t0 > limit:
                 state, msg = "failed", (f"{m['title']} is taking much longer than usual to load. It may still "
                                         "come up: its tile on the right shows its state.")
             try:
@@ -1043,7 +1084,7 @@ class AgentWindow(QWidget):
         elif ld.kind == "model":
             if state != "down" and getattr(ld, "phase", None) == "down":
                 ld.phase = state      # the connector is up: the model load itself takes about 50 s
-                ld.expected = time.time() - ld.started_at + 55.0
+                ld.expected = time.monotonic() - ld.t0 + 55.0
                 print("[gui] loading screen (model): the connector is up, loading the model", flush=True)
             ld.set_step(step)
             if state == "down" and time.monotonic() - self.llm_since > 120:
@@ -1123,6 +1164,8 @@ class AgentWindow(QWidget):
             self._weather_card(v, c)
         elif kind == "news":
             self._news_card(v, c)
+        elif kind == "stocks":
+            self._stocks_card(v, c)
         elif kind == "knowledge":
             for sec in c["sections"]:
                 v.addWidget(_label(sec["title"], "cardtitle"))
@@ -1196,6 +1239,56 @@ class AgentWindow(QWidget):
                 b.addWidget(_label(meta, "hint"))
             v.addWidget(box)
         v.addWidget(_label(f"Headlines: {c['source']}", "hint"))
+
+    @staticmethod
+    def _stocks_card(v, c):
+        v.addWidget(_label("📈  How the market is doing" if c.get("market") else "📈  Stock prices", "cardtitle"))
+        quotes = c["quotes"]
+        per_row = 3 if len(quotes) == 3 else 2 if len(quotes) > 1 else 1
+        row = None
+        for n, q in enumerate(quotes):
+            if n % per_row == 0:
+                row = QHBoxLayout()
+                row.setSpacing(10)
+                v.addLayout(row)
+            up = q["change"] is None or q["change"] >= 0
+            color = GREEN if up else "#e5534b"
+            box = QFrame()
+            box.setObjectName("tile")
+            b = QVBoxLayout(box)
+            b.setContentsMargins(14, 10, 14, 10)
+            b.setSpacing(2)
+            b.addWidget(_label(f"<b>{html.escape(q['name'])}</b>", rich=True))
+            b.addWidget(_label(f"{q['symbol']}  ·  {q['exchange']}", "small"))
+            arrow = "▲" if up else "▼"
+            big = QLabel(f"<span style='font-size:34px; font-weight:800; color:white'>"
+                         f"{html.escape(Stocks.price_text(q))}</span><br>"
+                         f"<span style='font-size:19px; color:{color}'>{arrow} "
+                         f"{html.escape(Stocks.change_text(q) or 'no change data')}</span>")
+            big.setTextFormat(Qt.RichText)
+            b.addWidget(big)
+            if len(q.get("history") or []) > 1:
+                month_up = q["history"][-1] >= q["history"][0]
+                b.addWidget(Sparkline(q["history"], GREEN if month_up else "#e5534b"))
+                b.addWidget(_label("Past month", "hint"))
+            rng = []
+            if q.get("day_low") is not None and q.get("day_high") is not None:
+                rng.append(f"Day {q['day_low']:,.2f} – {q['day_high']:,.2f}")
+            if q.get("year_low") is not None and q.get("year_high") is not None:
+                rng.append(f"52 wk {q['year_low']:,.2f} – {q['year_high']:,.2f}")
+            if rng:
+                b.addWidget(_label("  ·  ".join(rng), "small"))
+            b.addWidget(_label(("● Market open, " if q["open"] else "Market closed, last price ") + q["when"],
+                               "small"))
+            row.addWidget(box, 1)
+        if row is not None and len(quotes) % per_row:
+            row.addStretch(per_row - len(quotes) % per_row)
+        for note in c.get("notes") or []:
+            v.addWidget(_label(note, "small"))
+        if c.get("missing"):
+            v.addWidget(_label("Not found: " + ", ".join(c["missing"]), "small"))
+        v.addWidget(_label("Prices: Yahoo Finance, may be delayed. For information only, not investment advice.",
+                           "hint"))
 
     def _confirm_install(self, c, card=None):
         """An install needs a tap on Install now: the model can only offer it."""
@@ -1283,6 +1376,7 @@ class AgentWindow(QWidget):
     def _watch_llm(self):
         """Keep the model loaded in the connector, and report its state (thread)."""
         asked = 0.0
+        watchdog = LoadWatchdog()
         while True:
             if not self.conn.model_downloaded():
                 fetching = subprocess.run(["systemctl", "is-active", "--quiet", FETCH_UNIT]).returncode == 0 \
@@ -1297,6 +1391,12 @@ class AgentWindow(QWidget):
                 if state == "absent" and time.monotonic() - asked > 30:
                     asked = time.monotonic()
                     self.conn.request_load()
+                if watchdog.check(state):
+                    # the load failed inside the connector (the clock was set during it): start over
+                    print("[gui] the model load is stuck in the eIQ AAF Connector; restarting it", flush=True)
+                    self.conn.restart_connector()
+                    self.conn.request_load()
+                    asked = time.monotonic()
             try:
                 self.bridge.llm.emit(state, self.conn.last_rate)
             except RuntimeError:   # the window is gone (the app is quitting)

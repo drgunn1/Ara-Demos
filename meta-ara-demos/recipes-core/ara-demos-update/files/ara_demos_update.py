@@ -3,8 +3,13 @@
 
 Used by the demo apps (check for updates, start one, follow its progress) and from a shell:
 
-  ara-demos-update check          list demo packages that have a newer version in the feed
+  ara-demos-update check          list demo packages that have a newer version in the feed, and
+                                  demos new to this board
   ara-demos-update install        install them (asks first; -y: don't ask)
+
+New demos: a feed package in section "demos" that isn't installed is offered once. After it is
+installed it is remembered in /var/lib/ara-demos-update/known-demos, so a demo removed later
+(apt-get remove) isn't put back by the next update.
   ara-demos-update status         progress of the last install
 
 An install runs in its own transient systemd unit, not as a child of the app that asked for it:
@@ -26,6 +31,8 @@ SOURCES = "/etc/apt/sources.list.d/ara-demos.sources"
 STATE_DIR = "/run/ara-demos-update"
 STATUS = os.path.join(STATE_DIR, "status.json")
 LOG = "/var/log/ara-demos-update.log"
+KNOWN = "/var/lib/ara-demos-update/known-demos"
+DEMO_SECTION = "demos"
 UNIT = "ara-demos-update"
 APT_ENV = dict(os.environ, DEBIAN_FRONTEND="noninteractive", LC_ALL="C")
 
@@ -95,6 +102,26 @@ def installed_version(pkg):
     return ver if r.returncode == 0 and status.endswith(" installed") else None
 
 
+def _known():
+    try:
+        with open(KNOWN) as f:
+            return set(f.read().split())
+    except OSError:
+        return set()
+
+
+def _remember(packages):
+    """Add the demo packages that are now installed to KNOWN."""
+    feed = _feed_packages()
+    demos = {p for p, f in feed.items() if f.get("Section") == DEMO_SECTION and installed_version(p)}
+    names = _known() | demos | {p for p in packages if p in demos}
+    os.makedirs(os.path.dirname(KNOWN), exist_ok=True)
+    tmp = KNOWN + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(sorted(names)) + "\n")
+    os.replace(tmp, KNOWN)
+
+
 def notes(timeout=10):
     """The feed's NEWS file (release notes, newest first), or None."""
     url = feed_url()
@@ -108,9 +135,10 @@ def notes(timeout=10):
 
 
 def check(refresh=True, timeout=180):
-    """Look for newer versions of installed demo packages.
+    """Look for newer versions of installed demo packages, and for demos new to this board.
 
     Returns {"updates": [{"package", "installed", "candidate", "size"}], "error": str or None}.
+    A new demo has "installed": "not installed" and "new": True.
     refresh=False uses the index from the last check instead of downloading it."""
     if not feed_url():
         return {"updates": [], "error": f"no update feed ({SOURCES} is missing)"}
@@ -124,12 +152,15 @@ def check(refresh=True, timeout=180):
         if r.returncode != 0 or re.search(r"^(E|W): ", r.stdout + r.stderr, re.M):
             msg = [ln for ln in (r.stdout + r.stderr).splitlines() if ln.startswith(("E:", "W:"))]
             return {"updates": [], "error": "\n".join(msg[-3:]) or "apt-get update failed"}
-    ups = []
+    ups, known = [], _known()
     for pkg, f in sorted(_feed_packages().items()):
         have = installed_version(pkg)
         if have and _newer(f["Version"], have):
             ups.append({"package": pkg, "installed": have, "candidate": f["Version"],
                         "size": int(f.get("Size", 0))})
+        elif not have and f.get("Section") == DEMO_SECTION and pkg not in known:
+            ups.append({"package": pkg, "installed": "not installed", "candidate": f["Version"],
+                        "size": int(f.get("Size", 0)), "new": True})
     return {"updates": ups, "error": None}
 
 
@@ -208,7 +239,8 @@ def _worker(packages):
     rc = 1
     try:
         with _OnlyFeed() as parts:
-            cmd = ["apt-get", "install", "-y", "-q", "--only-upgrade", "-o", "Dpkg::Options::=--force-confold",
+            # not --only-upgrade: the list can hold demos new to this board (see check())
+            cmd = ["apt-get", "install", "-y", "-q", "-o", "Dpkg::Options::=--force-confold",
                    "-o", "Dpkg::Use-Pty=0"] + _apt_opts(parts) + list(packages)
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=APT_ENV)
             for line in p.stdout:
@@ -228,6 +260,11 @@ def _worker(packages):
             subprocess.run(["systemctl", "restart", u], capture_output=True)
             say(f"restarted {u}")
     ok = rc == 0
+    if ok:
+        try:
+            _remember(packages)
+        except Exception as e:  # noqa: BLE001 - only means a removed demo may be offered again
+            log.write(f"could not update {KNOWN}: {e}\n")
     msg = "Update installed." if ok else f"apt-get failed (exit {rc}); see {LOG}"
     log.write(msg + "\n")
     log.close()
@@ -254,7 +291,10 @@ def main(argv):
             print("The demos are up to date.")
             return 0
         for u in ups:
-            print(f"  {u['package']}: {u['installed']} -> {u['candidate']} ({_size(u['size'])})")
+            if u.get("new"):
+                print(f"  {u['package']}: new demo {u['candidate']} ({_size(u['size'])})")
+            else:
+                print(f"  {u['package']}: {u['installed']} -> {u['candidate']} ({_size(u['size'])})")
         if cmd == "check":
             return 0
         if "-y" not in argv and input("Install now? [y/N] ").strip().lower() not in ("y", "yes"):

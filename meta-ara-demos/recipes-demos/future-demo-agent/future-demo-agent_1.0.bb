@@ -3,14 +3,14 @@ DESCRIPTION = "Qt (PySide6) app for the Weston display: an AI agent, Qwen2.5-7B-
 Ara240 through the eIQ AAF Connector, that says which demos of this layer are on the board, checks the \
 update feed (ara-demos-update) to see whether they are up to date, and starts and stops them. It also \
 gives the weather (Open-Meteo) and the latest news headlines (BBC News and \
-Google News RSS), answers questions about Future Electronics from \
+Google News RSS), stock prices (Yahoo Finance), answers questions about Future Electronics from \
 /usr/share/ara-demos/knowledge, and brings up Bluetooth (btnxpuart) to pair wireless game controllers \
 for the games. The demos it knows are JSON manifests in /usr/share/ara-demos/demos.d \
 (add one per new demo)."
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r5"
+PR = "r6"
 
 LICENSE = "Proprietary"
 LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=6f0ed1882082f8ef55c7b8e937abe98e"
@@ -35,7 +35,7 @@ do_compile[noexec] = "1"
 
 do_install() {
     install -d ${D}${APPDIR}/assets
-    for f in demo_agent.py agent.py gui.py registry.py llm_client.py weather.py news.py knowledge.py bluetooth.py; do
+    for f in demo_agent.py agent.py gui.py registry.py llm_client.py weather.py news.py stocks.py knowledge.py bluetooth.py; do
         install -m 0644 ${S}/app/$f ${D}${APPDIR}/
     done
     install -m 0644 ${S}/app/assets/future_electronics_logo.svg ${D}${APPDIR}/assets/

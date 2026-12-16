@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Set the clock from internet time once at boot, before the eIQ AAF Connector loads the AI model.
+
+The board's clock loses the time when it is powered off, so it boots with the date systemd last
+saved, often weeks old. ntpd steps the clock as soon as it hears from pool.ntp.org, and if that
+happens while Qwen2.5-7B is loading onto the Ara240, the Ara client library (which times the load
+with the wall clock) fails the load with DV_MODEL_LOAD_FAILURE. This runs early in boot, before
+ntpd (ara-clock-set.service), and sets the clock with one SNTP query, so the step comes before the
+load, which can't begin until the Ara240 is initialized, about 50 s after power-up.
+
+It never holds up a board without internet: it returns at once when no interface has a network
+link, and gives up after DEADLINE seconds in all. It always exits 0. The demo agent also restarts
+a load that got stuck anyway (say a cable plugged in mid-load, and ntpd setting the clock then).
+"""
+import glob
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+DEADLINE = float(os.environ.get("ARA_CLOCK_DEADLINE", "40"))
+SERVER = os.environ.get("ARA_CLOCK_SERVER", "pool.ntp.org")
+LINK_WAIT = 5.0          # Ethernet shows its link about 3 s after the interface comes up
+NTP_EPOCH = 2208988800   # 1900-01-01 to 1970-01-01, in seconds
+CLOCK_FILE = "/var/lib/systemd/timesync/clock"
+
+t_start = time.monotonic()
+
+
+def say(msg):
+    print(f"ara-clock-set: {msg}", flush=True)
+
+
+def left():
+    return DEADLINE - (time.monotonic() - t_start)
+
+
+def link_up():
+    """A cable or a Wi-Fi association on any interface but lo."""
+    for path in glob.glob("/sys/class/net/*/carrier"):
+        if path.split("/")[4] == "lo":
+            continue
+        try:
+            with open(path) as f:
+                if f.read().strip() == "1":
+                    return True
+        except OSError:      # reading carrier fails while an interface is down
+            pass
+    return False
+
+
+def has_route():
+    """An IPv4 default route: DHCP is done."""
+    try:
+        with open("/proc/net/route") as f:
+            return any(line.split()[1] == "00000000" for line in f.readlines()[1:] if line.split())
+    except OSError:
+        return False
+
+
+def resolve(name, timeout):
+    """IPv4 addresses of name, or [] (getaddrinfo has no timeout of its own)."""
+    out = []
+
+    def work():
+        try:
+            out.extend(sorted({a[4][0] for a in socket.getaddrinfo(name, 123, socket.AF_INET,
+                                                                   socket.SOCK_DGRAM)}))
+        except OSError:
+            pass
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout)
+    return list(out)
+
+
+def to_ntp(t):
+    return struct.pack("!II", int(t) + NTP_EPOCH, int((t % 1) * 2 ** 32))
+
+
+def from_ntp(b):
+    sec, frac = struct.unpack("!II", b)
+    return sec - NTP_EPOCH + frac / 2 ** 32
+
+
+def sntp_offset(addr, timeout):
+    """Seconds to add to the clock, from one SNTP exchange with addr (None if no good answer)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        t1 = time.time()
+        sent = to_ntp(t1)
+        s.sendto(b"\x1b" + 39 * b"\0" + sent, (addr, 123))    # version 3, client mode
+        while True:
+            data, src = s.recvfrom(512)
+            t4 = time.time()
+            if src[0] == addr and len(data) >= 48:
+                break
+    mode, stratum = data[0] & 7, data[1]
+    if mode != 4 or not 1 <= stratum <= 15 or data[24:32] != sent or data[40:48] == bytes(8):
+        return None
+    t2, t3 = from_ntp(data[32:40]), from_ntp(data[40:48])
+    return ((t2 - t1) + (t3 - t4)) / 2
+
+
+def main():
+    while not link_up():
+        if time.monotonic() - t_start > LINK_WAIT:
+            say("no network link, clock left as it is")
+            return
+        time.sleep(0.5)
+    while not has_route():
+        if left() <= 0:
+            say("no address from DHCP, clock left as it is")
+            return
+        if not link_up():
+            say("network link lost, clock left as it is")
+            return
+        time.sleep(0.5)
+    addrs = resolve(SERVER, min(8.0, max(1.0, left())))
+    if not addrs:
+        say(f"can't resolve {SERVER} (no internet?), clock left as it is")
+        return
+    for addr in addrs[:4] * 2:             # each server twice: the first packet can be lost
+        if left() <= 0:
+            break
+        try:
+            offset = sntp_offset(addr, min(3.0, max(0.5, left())))
+        except OSError:
+            continue
+        if offset is None:
+            continue
+        before = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        if abs(offset) < 1.0:
+            say(f"clock already right ({offset:+.3f} s, from {addr})")
+        else:
+            time.clock_settime(time.CLOCK_REALTIME, time.time() + offset)
+            say(f"clock set from {SERVER} ({addr}): was {before} UTC, now "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC")
+            # keep the board's RTC (it runs across a reboot) and systemd's saved time up to date
+            subprocess.run(["hwclock", "--systohc", "--utc"], capture_output=True, timeout=10)
+        if os.path.isdir(os.path.dirname(CLOCK_FILE)):
+            try:
+                os.utime(CLOCK_FILE)
+            except OSError:
+                pass
+        return
+    say(f"no answer from {SERVER}, clock left as it is")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001  never fail the boot over the clock
+        say(f"skipped: {e}")
+    sys.exit(0)

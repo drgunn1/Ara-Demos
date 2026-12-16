@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 os.environ["AGENT_START_CHECK_S"] = "0"
-from fakes import DEMOS_D, FakeBluez, FakeConnector, FakeSystem, FakeNewsService, FakeUpdater, FakeWeatherService  # noqa: E402
+from fakes import DEMOS_D, FakeBluez, FakeConnector, FakeSystem, FakeNewsService, FakeStocksService, FakeUpdater, FakeWeatherService  # noqa: E402
 
 import agent as agent_mod  # noqa: E402
 import registry as registry_mod  # noqa: E402
@@ -17,6 +17,7 @@ from registry import Registry  # noqa: E402
 from knowledge import Knowledge  # noqa: E402
 from weather import Weather  # noqa: E402
 from news import News, age  # noqa: E402
+from stocks import Stocks  # noqa: E402
 from bluetooth import Bluetooth, BluetoothError  # noqa: E402
 
 
@@ -27,7 +28,8 @@ def make(installed=None, updater=None, llm_state="ready"):
     conn = Connector(fake.url)
     ag = Agent(reg, conn, llm_ready=lambda: conn.model_state() == "ready",
                weather=Weather(fetch=FakeWeatherService(), default_location="Montreal"),
-               news=News(fetch=FakeNewsService(), now=lambda: FakeNewsService.NOW))
+               news=News(fetch=FakeNewsService(), now=lambda: FakeNewsService.NOW),
+               stocks=Stocks(fetch=FakeStocksService(), now=lambda: FakeStocksService.NOW))
     return ag, reg, sysm, fake, conn
 
 
@@ -486,6 +488,99 @@ class TestNews(unittest.TestCase):
         self.ag.tools.news = News(fetch=FakeNewsService())
         r = self.ag.tools.execute("get_news", {"query": "xyzzy"})
         self.assertIn("found no news about xyzzy", r.lead)
+
+
+class TestStocks(unittest.TestCase):
+    def setUp(self):
+        self.ag, self.reg, self.sysm, self.fake, self.conn = make()
+
+    def tearDown(self):
+        self.fake.close()
+
+    def test_routes(self):
+        cases = {
+            "What is NXP stock at?": ("get_stock_price", {"symbols": ["NXP"]}),
+            "NXP stock price": ("get_stock_price", {"symbols": ["NXP"]}),
+            "How's Tesla stock doing?": ("get_stock_price", {"symbols": ["Tesla"]}),
+            "What are shares of Apple trading at?": ("get_stock_price", {"symbols": ["Apple"]}),
+            "compare NXP and Nvidia stock": ("get_stock_price", {"symbols": ["NXP", "Nvidia"]}),
+            "AAPL, TSLA and MSFT stock prices": ("get_stock_price", {"symbols": ["AAPL", "TSLA", "MSFT"]}),
+            "What's the Dow at?": ("get_stock_price", {"symbols": ["Dow"]}),
+            "how much is bitcoin?": ("get_stock_price", {"symbols": ["bitcoin"]}),
+            "How is the stock market doing?": ("get_stock_price", {}),
+            "How are the markets today?": ("get_stock_price", {}),
+            "news about NXP stock": ("get_news", {"query": "NXP stock"}),
+            "Should I buy Nvidia stock?": ("get_stock_price", {"symbols": ["Nvidia"]}),
+            "Will NXP stock go up?": ("get_stock_price", {"symbols": ["NXP"]}),
+            "Is Apple stock a good investment?": ("get_stock_price", {"symbols": ["Apple"]}),
+        }
+        for q, want in cases.items():
+            self.assertEqual(route(q, self.reg), want, q)
+
+    def test_symbols(self):
+        st = Stocks(fetch=FakeStocksService(), now=lambda: FakeStocksService.NOW)
+        self.assertEqual(st.symbol_for("NXP"), "NXPI")                # alias, not the NXP fund
+        self.assertEqual(st.symbol_for("Nvidia"), "NVDA")
+        self.assertEqual(st.symbol_for("apple"), "AAPL")              # a name match, not the futures
+        self.assertEqual(st.symbol_for("the Dow"), "^DJI")
+        self.assertEqual(st.symbol_for("NXPI"), "NXPI")
+
+    def test_quotes(self):
+        st = Stocks(fetch=FakeStocksService(), now=lambda: FakeStocksService.NOW)
+        rep = st.quotes(["NXP", "Nvidia", "Atlantis Corp"])
+        self.assertEqual([q["symbol"] for q in rep["quotes"]], ["NXPI", "NVDA"])
+        self.assertEqual(rep["missing"], ["Atlantis Corp"])
+        q = rep["quotes"][0]
+        self.assertTrue(q["open"])
+        self.assertEqual(q["when"], "11:55 AM EST")
+        self.assertEqual(Stocks.price_text(q), "254.44 USD")
+        self.assertEqual(Stocks.change_text(q), "+12.78 (+5.29%)")
+        self.assertEqual(q["history"], [228.996, 241.718, 254.44])
+        self.assertIn("NXPI Inc. (NXPI, NasdaqGS): 254.44 USD, +12.78 (+5.29%) today (market open, as of "
+                      "11:55 AM EST); +11.1% over the past month.", Stocks.summary(rep))
+        rep = st.quotes([])
+        self.assertTrue(rep["market"])
+        self.assertEqual([q["symbol"] for q in rep["quotes"]], ["^GSPC", "^DJI", "^IXIC"])
+        self.assertEqual(Stocks.price_text(rep["quotes"][0]), "6,974.23")        # an index: no currency
+
+    def test_stock_question(self):
+        self.fake.replies = ["NXP is up more than 5% today."]
+        reply, _, cards, _ = collect(self.ag, "What is NXP stock at?")
+        self.assertEqual(cards[0]["type"], "stocks")
+        self.assertEqual(reply, "NXP is up more than 5% today.")
+        req = self.fake.requests[0]
+        self.assertIn("254.44 USD", req["messages"][-1]["content"])
+        self.assertIn("Never give investment advice", req["messages"][0]["content"])
+
+    def test_stock_without_model(self):
+        self.fake.state = "loading"
+        reply, _, cards, _ = collect(self.ag, "What's Future Electronics stock at?")
+        self.assertEqual(cards[0]["quotes"][0]["symbol"], "3036.TW")
+        self.assertEqual(reply, "Future Electronics is private: it's owned by WT Microelectronics (3036.TW). "
+                                "3036.TW is at 177.50 TWD, up 1.0%.")
+        reply, _, _, _ = collect(self.ag, "how is the market doing?")
+        self.assertTrue(reply.startswith("S&P 500 is at 6,974.23, up 0.4%; ^DJI Inc. is at 48,000.00, down 0.1%"))
+
+    def test_no_advice(self):
+        self.fake.replies = ["Yes, buy it now!"]
+        reply, _, cards, _ = collect(self.ag, "Should I buy Nvidia stock?")
+        self.assertEqual(cards[0]["type"], "stocks")
+        self.assertEqual(reply, "I can't give investment advice, but here's where it stands: NVDA is at 180.00 USD, "
+                                "up 2.5%.")
+        self.assertEqual(self.fake.requests, [])                     # the model wasn't asked
+
+    def test_stock_errors(self):
+        self.ag.tools.stocks = Stocks(fetch=FakeStocksService(offline=True))
+        self.fake.replies = ["NXP is doing great!"]
+        reply, _, cards, _ = collect(self.ag, "NXP stock price")
+        self.assertEqual(cards[0]["type"], "error")
+        self.assertIn("can't be reached", cards[0]["message"])
+        self.assertTrue(reply.startswith("Sorry, I couldn't get the stock price"))   # not the model's guess
+        self.ag.tools.stocks = Stocks(fetch=FakeStocksService())
+        r = self.ag.tools.execute("get_stock_price", {"symbols": ["Atlantis Corp"]})
+        self.assertIn("couldn't find a stock called 'Atlantis Corp'", r.lead)
+        r = self.ag.tools.execute("get_stock_price", {"symbols": "nvidia and apple"})   # a string from the model
+        self.assertEqual([q["symbol"] for q in r.card["quotes"]], ["NVDA", "AAPL"])
 
 
 XBOX = {"mac": "5C:BA:37:8C:FA:86", "name": "Xbox Wireless Controller", "icon": "input-gaming"}

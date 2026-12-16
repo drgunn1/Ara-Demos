@@ -29,12 +29,13 @@ from bluetooth import PAIRING_HELP, Bluetooth, BluetoothError
 from knowledge import Knowledge
 from llm_client import MAX_PROMPT_TOKENS, LLMError
 from news import News, NewsError, topic_of
+from stocks import Stocks, StockError
 from weather import Weather, WeatherError
 
 TOOL_NAMES = ("list_demos", "demo_info", "check_updates", "run_demo", "stop_demo", "install_updates",
-              "get_weather", "get_news", "about_future_electronics", "bluetooth_status", "bluetooth_on", "pair_controller")
+              "get_weather", "get_news", "get_stock_price", "about_future_electronics", "bluetooth_status", "bluetooth_on", "pair_controller")
 # skip_ask is not offered to the model: the screen's "start without/with a controller" buttons use it
-TOOL_ARGS = ("demo", "option", "location", "question", "topic", "query", "skip_ask")
+TOOL_ARGS = ("demo", "option", "location", "question", "topic", "query", "symbols", "skip_ask")
 USE_ROUTER = os.environ.get("AGENT_ROUTER", "1") != "0"
 USE_COMMENT = os.environ.get("AGENT_COMMENT", "1") != "0"
 MAX_TOOL_ROUNDS = 3
@@ -79,10 +80,11 @@ class ToolResult:
 
 # ---------------------------------------------------------------------------------- tools
 class Tools:
-    def __init__(self, registry, weather=None, knowledge=None, bluetooth=None, news=None):
+    def __init__(self, registry, weather=None, knowledge=None, bluetooth=None, news=None, stocks=None):
         self.reg = registry
         self.weather = weather or Weather()
         self.news = news or News()
+        self.stocks = stocks or Stocks()
         self.knowledge = knowledge or Knowledge()
         self.bt = bluetooth or Bluetooth()
         self.last_check = None      # (time, result of check_updates)
@@ -112,6 +114,10 @@ class Tools:
                            "description": "leave out for world news"},
                  "query": {"type": "string", "description": "a company, person or subject to find news "
                            "about, e.g. 'NXP'; leave out for general news"}}),
+            _fn("get_stock_price", "Current stock prices (may be delayed) of companies, tickers or indexes; "
+                "with no symbols, how the stock market is doing (S&P 500, Dow Jones, Nasdaq).",
+                {"symbols": {"type": "array", "items": {"type": "string"}, "maxItems": 4,
+                             "description": "company names or ticker symbols, e.g. ['NXP', 'NVDA', 'S&P 500']"}}),
             _fn("about_future_electronics", "Facts about Future Electronics (the company that made these "
                 "demos): history, owner, locations, products, services, contact.",
                 {"question": {"type": "string", "description": "the user's question"}}, ["question"]),
@@ -137,6 +143,9 @@ class Tools:
         except NewsError as e:
             return ToolResult(name, args, f"error: {e}", {"type": "error", "message": f"News: {e}"},
                               f"Sorry, I couldn't get the news: {e}.")
+        except StockError as e:
+            return ToolResult(name, args, f"error: {e}", {"type": "error", "message": f"Stocks: {e}"},
+                              f"Sorry, I couldn't get the stock price: {e}.")
         except BluetoothError as e:
             return ToolResult(name, args, f"error: {e}", {"type": "error", "message": f"Bluetooth: {e}"},
                               f"Sorry, I couldn't turn on Bluetooth: {e}")
@@ -254,6 +263,25 @@ class Tools:
         return ToolResult("get_news", args, self.news.summary(rep), dict(rep, type="news"), lead,
                           lead + "\n\n" + md)
 
+    def _get_stock_price(self, symbols=None):
+        if isinstance(symbols, str):
+            symbols = [x for x in re.split(r"\s*,\s*|\s+and\s+", symbols) if x]
+        rep = self.stocks.quotes(symbols or [])
+        parts = []
+        for q in rep["quotes"]:
+            ch = f", {'up' if q['change'] >= 0 else 'down'} {abs(q['change_pct']):.1f}%" \
+                if q["change"] is not None else ""
+            parts.append(f"{q['name'] if q['kind'] == 'INDEX' else q['symbol']} is at "
+                         f"{Stocks.price_text(q)}{ch}")
+        lead = ("; ".join(parts[:-1]) + " and " + parts[-1] if len(parts) > 1 else parts[0]) + "."
+        lead = lead[0].upper() + lead[1:]
+        if rep["notes"]:
+            lead = rep["notes"][0] + " " + lead
+        if rep["missing"]:
+            lead += f" I couldn't find {', '.join(rep['missing'])}."
+        return ToolResult("get_stock_price", {"symbols": symbols} if symbols else {},
+                          Stocks.summary(rep), dict(rep, type="stocks"), lead)
+
     def _about_future_electronics(self, question=""):
         secs = self.knowledge.search(question or "Future Electronics")
         if not secs:
@@ -345,6 +373,36 @@ _NEWS_BEFORE = re.compile(r"(?:any|the|latest|recent|today'?s)?\s*([a-z][a-z0-9 
 _NOT_NEWS_WORDS = re.compile(r"^(?:(?:what'?s|what is|what are|show|tell|give|get|me|us|the|in|any|some|latest|recent|"
                              r"today'?s|top|good|bad|new|current|most|important|big|biggest|world|global|"
                              r"international|breaking|is|are|there|can|you|please|check|read)\s*)+$")
+_STOCKS = re.compile(r"\b(stocks?|shares?|share price|ticker|trading at|market cap|nasdaq|dow jones|the dow|"
+                     r"s ?& ?p|sp ?500|tsx|stock ?market|bitcoin|ethereum|crypto)\b"
+                     r"|\bhow (is|are|'?s) the markets?\b|\bmarkets? (today|doing|right now)\b")
+_STOCK_FILLER = re.compile(
+    r"\b(what'?s|what is|what are|how'?s|how is|how are|how did|how'?re|tell me|show me|show|give me|get me|get|"
+    r"check|look up|find|can you|could you|please|i want to know|i'?d like to know|me|the|a|an|current|currently|"
+    r"latest|today'?s?|right now|now|this morning|at the moment|price|prices|value|worth|stocks?|shares?|"
+    r"share price|stock price|ticker|symbol|quotes?|trading at|trading|doing|performing|of|for|on|in|at|is|are|"
+    r"did|do|does|its|their|market cap|how much|compare|up|down|going|cost|costs|change|changed|move|moving|"
+    r"higher|lower|right|so far|this week|should|i|we|buy|buying|sell|selling|invest|investing|investment|hold|"
+    r"good|great|bad|time|idea|to|into|worth it|it|recommend|predict|will|go|rise|fall|drop|crash|any|more|"
+    r"think|you|about)\b|'s\b|[?!.]", re.I)
+# a stock question asking for advice: the price is shown, the model doesn't comment
+_ADVICE = re.compile(r"\b(should (i|we)|buy|sell|invest(ing|ment)?|hold|short it|good (time|idea|investment|buy|pick)"
+                     r"|worth (buying|it)|recommend|predict|forecast|price target|will (it|they|\w+) (go|rise|fall|"
+                     r"drop|crash|recover))\b", re.I)
+ADVICE_LEAD = "I can't give investment advice, but here's where it stands: "
+_MARKET_WORDS = re.compile(r"^(the )?(stock )?markets?( today)?$|^$")
+
+
+def stock_names(text):
+    """Company names, tickers or indexes a stock question names ("NXP and Nvidia stock" ->
+    ["NXP", "Nvidia"]); [] for the market as a whole."""
+    s = re.sub(r"\s+", " ", _STOCK_FILLER.sub(" ", text)).strip(" ,")
+    if _MARKET_WORDS.match(s.lower()):
+        return []
+    parts = [p.strip(" ,'\"") for p in re.split(r"\s*,\s*|\s+(?:and|vs\.?|versus|or|compared to|&(?!\s*p))\s+", s)]
+    return [p for p in parts if p and not _MARKET_WORDS.match(p.lower())][:4]
+
+
 _BLUETOOTH = re.compile(r"\bbluetooth\b|\bbtnxpuart\b|\b(game ?)?controllers?\b|\bgame ?pads?\b|\bjoysticks?\b|\bjoy-?pads?\b"
                         r"|\bxbox\b|\bdual ?(shock|sense)\b")
 _PAIR = re.compile(r"\b(pair|pairing|connect|sync|add|set ?up|hook up|link)\b")
@@ -393,6 +451,9 @@ def route(text, reg):
         return "get_weather", ({"location": place} if place else {})
     if not demo and _NEWS.search(t) and not re.search(r"\b(demos?|updates?|versions?)\b", t):
         return "get_news", news_args(text)
+    if not demo and _STOCKS.search(t):
+        names = stock_names(text)
+        return "get_stock_price", ({"symbols": names} if names else {})
     if not demo and _BLUETOOTH.search(t) and not _UPDATE_CHECK.search(t):
         if _PAIR.search(t):
             return "pair_controller", {}
@@ -516,11 +577,11 @@ def text_tool_calls(text):
 # ---------------------------------------------------------------------------------- agent
 class Agent:
     def __init__(self, registry, llm, llm_ready=lambda: True, weather=None, knowledge=None, bluetooth=None,
-                 news=None):
+                 news=None, stocks=None):
         self.reg = registry
         self.llm = llm
         self.llm_ready = llm_ready
-        self.tools = Tools(registry, weather, knowledge, bluetooth, news)
+        self.tools = Tools(registry, weather, knowledge, bluetooth, news, stocks)
         self.history = []           # [{"role": "user"|"assistant", "content": str}]
         self.last_facts = ""        # the last tool result, for follow-up questions
         self._stop = False
@@ -537,11 +598,11 @@ class Agent:
         return ("You are the Future Electronics demo assistant on an NXP i.MX95 FRDM board with an "
                 "NXP Ara240 NPU. You are Qwen2.5-7B-Instruct running on the Ara240 itself, with no cloud. "
                 "You help people find, update and run the Ara240 demos:\n" + demos + "\n"
-                "You can also give the weather (get_weather), the latest news headlines (get_news) and answer questions about Future Electronics "
+                "You can also give the weather (get_weather), the latest news headlines (get_news), stock prices (get_stock_price) and answer questions about Future Electronics "
                 "(about_future_electronics); for buying parts, prices, quotes, samples or contacts, call "
                 "about_future_electronics. For wireless game controllers use bluetooth_status, bluetooth_on "
                 "and pair_controller. "
-                "Use the tools for facts; never guess versions, states, demo names, the weather, the news or facts "
+                "Never give investment advice or predict prices. Use the tools for facts; never guess versions, states, demo names, the weather, the news, stock prices or facts "
                 "about Future Electronics. The screen shows "
                 "tool results as cards, so don't repeat lists or version numbers: reply in one to three "
                 "short, friendly sentences. Never write URLs no tool gave you, images or code." + facts)
@@ -551,7 +612,8 @@ class Agent:
         return ("You are the Future Electronics demo assistant, running as Qwen2.5-7B on an NXP Ara240 "
                 "NPU on an NXP i.MX95 board. The screen already shows the tool result to the user. "
                 "Reply to the user in ONE short, friendly sentence (at most 25 words) about it. "
-                "Do not repeat version numbers or lists. No URLs, images or code.")
+                "Do not repeat version numbers or lists. Never give investment advice or predict prices. "
+                "No URLs, images or code.")
 
     def answer_prompt(self):
         """For a question about Future Electronics: answer it from the tool result only."""
@@ -605,10 +667,22 @@ class Agent:
         emit("done", reply)
         return reply
 
+    @staticmethod
+    def _stock_reply(text, r):
+        """A fixed reply for a stock question the model shouldn't comment on: one asking for advice
+        (buy, sell, will it go up?) or one whose prices couldn't be found."""
+        if r.name != "get_stock_price":
+            return None
+        if (r.card or {}).get("type") == "error":
+            return r.lead
+        if _ADVICE.search(text):
+            return ADVICE_LEAD + r.lead
+        return None
+
     def _run_tool(self, name, args, emit, call_id=None):
         hints = {"check_updates": "Checking the update feed…", "install_updates": "Checking the update feed…",
                  "run_demo": "Starting the demo…", "stop_demo": "Stopping the demo…",
-                 "get_weather": "Checking the weather…", "get_news": "Getting the latest news…", "bluetooth_on": "Turning on Bluetooth…",
+                 "get_weather": "Checking the weather…", "get_news": "Getting the latest news…", "get_stock_price": "Checking stock prices…", "bluetooth_on": "Turning on Bluetooth…",
                  "pair_controller": "Turning on Bluetooth…", "bluetooth_status": "Checking Bluetooth…"}
         emit("status", hints.get(name, "Looking that up…"))
         print(f"[agent] tool {name}({json.dumps(args)})", flush=True)
@@ -625,17 +699,22 @@ class Agent:
             if routed:
                 r = self._run_tool(*routed, emit=emit)
                 results.append(r)
-                emit("text", r.lead)
-                return r.lead
+                lead = self._stock_reply(text, r) or r.lead
+                emit("text", lead)
+                return lead
             msg = ("The AI model isn't ready yet (it may still be loading onto the Ara240). Meanwhile I can "
                    "tell you which demos are available, check for updates, start or stop a demo by name, "
-                   "or give you the weather and the news.")
+                   "or give you the weather, the news and stock prices.")
             emit("text", msg)
             return msg
 
         if routed:
             r = self._run_tool(*routed, emit=emit)
             results.append(r)
+            fixed = self._stock_reply(text, r)
+            if fixed:
+                emit("text", fixed)
+                return fixed
             if not USE_COMMENT:
                 emit("text", r.lead)
                 return r.lead

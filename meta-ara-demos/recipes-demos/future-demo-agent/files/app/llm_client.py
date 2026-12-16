@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 import socket
+import subprocess
 import time
 import urllib.parse
 
@@ -23,8 +24,54 @@ MODEL_REPO = os.environ.get("MODEL_REPO", f"nxp/{LLM_MODEL}-Ara240")
 MAX_PROMPT_TOKENS = int(os.environ.get("LLM_MAX_PROMPT", "2047"))
 
 
+CONNECTOR_UNIT = "eiq-aaf-connector.service"
+
+
 class LLMError(Exception):
     pass
+
+
+class LoadWatchdog:
+    """Spots a model load the connector will never finish, so it can be restarted.
+
+    The Ara client library in the connector times the model load with the wall clock. When ntpd
+    sets the clock during a load (the first internet time after boot can be weeks away from the
+    clock the board booted with: it has no RTC battery), the load "times out" at once with
+    DV_MODEL_LOAD_FAILURE and the connector says "loading" from then on without trying again.
+    check() is called with each model state: True means restart the connector and load again,
+    either JUMP_GRACE s after a clock step during a load that hasn't finished, or STUCK_S s into
+    any load (one normally takes about 50 s). At most MAX_RESTARTS times."""
+    JUMP_S = 30.0         # a wall-clock change this big, against the monotonic clock, is a step
+    JUMP_GRACE = 60.0
+    STUCK_S = 240.0
+    MAX_RESTARTS = 2
+
+    def __init__(self, wall=time.time, mono=time.monotonic):
+        self.wall, self.mono = wall, mono
+        self.offset = wall() - mono()
+        self.since = None      # monotonic time this load was first seen
+        self.jumped = None     # monotonic time of a clock step during it
+        self.restarts = 0
+
+    def check(self, state):
+        now = self.mono()
+        offset = self.wall() - now
+        stepped = abs(offset - self.offset) > self.JUMP_S
+        self.offset = offset
+        if state != "loading":
+            self.since = self.jumped = None
+            return False
+        if self.since is None:
+            self.since = now
+        if stepped:
+            self.jumped = now
+        if self.restarts >= self.MAX_RESTARTS:
+            return False
+        if now - self.since > self.STUCK_S or (self.jumped is not None and now - self.jumped > self.JUMP_GRACE):
+            self.restarts += 1
+            self.since = self.jumped = None
+            return True
+        return False
 
 
 def _find_key(obj, key):
@@ -93,6 +140,15 @@ class Connector:
             self._request("POST", "/v1/models", body, timeout=10)
         except (OSError, http.client.HTTPException):
             pass
+
+    @staticmethod
+    def restart_connector():
+        """Restart the connector, which drops a stuck load (True once it answers again)."""
+        try:
+            return subprocess.run(["systemctl", "restart", CONNECTOR_UNIT], capture_output=True,
+                                  timeout=240).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     @staticmethod
     def model_downloaded():

@@ -213,6 +213,49 @@ class FakeNewsService:
 </channel></rss>""".encode()
 
 
+class FakeStocksService:
+    """Yahoo Finance search and chart answers (a fetch(url) for stocks.Stocks). NOW is 2026-12-16
+    17:00 UTC (12:00 in New York: the market is open)."""
+    NOW = 1797440400.0
+    SEARCH = {
+        "nvidia": [("NVDA", "NVIDIA Corporation", "EQUITY"), ("SNVDA=F", "NVIDIA futures", "FUTURE")],
+        "apple": [("SAAPL=F", "Apple Inc Stock Futures", "FUTURE"), ("AAPL", "Apple Inc.", "EQUITY"),
+                  ("APLE", "Apple Hospitality REIT, Inc.", "EQUITY")],
+        "nxpi": [("NXPI", "NXP Semiconductors N.V.", "EQUITY")],
+    }
+    PRICES = {"NVDA": (180.0, 2.5), "AAPL": (250.0, -1.2), "NXPI": (254.44, 5.29), "^GSPC": (6974.23, 0.4),
+              "^DJI": (48000.0, -0.1), "^IXIC": (23500.5, 0.8), "3036.TW": (177.5, 1.0)}
+
+    def __init__(self, offline=False):
+        self.offline = offline
+        self.urls = []
+
+    def __call__(self, url):
+        import urllib.parse
+        from stocks import StockError
+        self.urls.append(url)
+        if self.offline:
+            raise StockError("the stock price service can't be reached (no network)")
+        if "/search" in url:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["q"][0].lower()
+            return {"quotes": [{"symbol": s, "longname": n, "quoteType": k} for s, n, k in self.SEARCH.get(q, [])]}
+        sym = urllib.parse.unquote(url.split("/chart/")[1].split("?")[0])
+        if sym not in self.PRICES:
+            return None                                     # 404
+        price, pct = self.PRICES[sym]
+        start = 1797431400                                  # 09:30 New York
+        return {"chart": {"result": [{
+            "meta": {"symbol": sym, "longName": {"^GSPC": "S&P 500"}.get(sym, sym + " Inc."),
+                     "fullExchangeName": "NasdaqGS", "currency": "TWD" if sym.endswith(".TW") else "USD",
+                     "instrumentType": "INDEX" if sym.startswith("^") else "EQUITY",
+                     "regularMarketPrice": price, "regularMarketChangePercent": pct,
+                     "regularMarketDayLow": price * 0.98, "regularMarketDayHigh": price * 1.01,
+                     "fiftyTwoWeekLow": price * 0.7, "fiftyTwoWeekHigh": price * 1.3,
+                     "regularMarketTime": 1797440100, "gmtoffset": -18000, "timezone": "EST",
+                     "currentTradingPeriod": {"regular": {"start": start, "end": start + 23400}}},
+            "indicators": {"quote": [{"close": [price * 0.9, None, price * 0.95, price]}]}}]}}
+
+
 class FakeBluez:
     """modprobe, systemctl and bluetoothctl for bluetooth.Bluetooth: Bluetooth(run=fake,
     sys_dir=fake.sys_dir). Starts with the driver not loaded, like a board after boot."""

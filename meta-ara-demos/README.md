@@ -308,6 +308,16 @@ Google News search: only those words are sent. `AGENT_NEWS_FEED` replaces the wo
 `AGENT_NEWS_REGION` picks the Google News edition (default `CA:en`) and `AGENT_NEWS_SEARCH_URL` the
 search feed (in `/etc/default/future-demo-agent`). Headlines are kept for 10 minutes.
 
+**Stock prices.** `get_stock_price` asks Yahoo Finance's public chart and search endpoints (free, no
+API key; the board needs internet) for the price of up to four companies, tickers or indexes ("NXP
+stock", "compare NXP and Nvidia", "what's the Dow at?", "Bitcoin"), or for the S&P 500, Dow Jones and
+Nasdaq when no company is named ("how's the market?"; `AGENT_STOCKS_MARKET` changes the list). The
+card shows the price, the day's change, a one-month chart, the day and 52-week ranges and whether the
+market is open. Prices may be delayed. Only the names asked about are sent. "NXP" means NXPI, and
+"Future Electronics" (private) shows its owner, WT Microelectronics (3036.TW). The agent gives no
+investment advice: a question like "should I buy Nvidia?" shows the price with a fixed "I can't give
+investment advice" reply, and the model isn't asked.
+
 **Future Electronics questions.** `about_future_electronics` finds the one or two best-matching sections
 of `files/knowledge/future-electronics.md` (installed to `/usr/share/ara-demos/knowledge/`); the model
 answers from them only (`AGENT_ANSWER_TOKENS`, default 110) and the card shows them. Keep the file

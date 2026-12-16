@@ -330,9 +330,16 @@ def main():
     # the repository
     out_dir = a.local or tempfile.mkdtemp(prefix="ara-demos-feed-")
     os.makedirs(out_dir, exist_ok=True)
+    # a package whose version is already in the feed keeps the feed's copy and index entry: a
+    # rebuild at the same version has other bytes (dates), and only changed versions are uploaded
+    unchanged = {p for p in current if p not in changed and p in manifest}
+    for p in unchanged:
+        current[p].update({k: manifest[p][k] for k in ("hash", "file", "size") if k in manifest[p]})
     for p, c in current.items():
         dst = os.path.join(out_dir, c["file"])
-        if p not in keep_old and not os.path.exists(dst):
+        if p in keep_old or (p in unchanged and not a.local):
+            continue
+        if not os.path.exists(dst):
             shutil.copy2(c["path"], dst)
     pk = out(["dpkg-scanpackages", "-m", ".", "/dev/null"], cwd=out_dir)
     pk = re.sub(r"^Filename: \./", "Filename: ", pk, flags=re.M)  # flat: release assets have no folders
@@ -345,6 +352,10 @@ def main():
             fn = re.search(r"^Filename: (.+)$", st, flags=re.M)
             if fn and fn.group(1) not in mine and fn.group(1) in have_now:
                 pk = pk.rstrip("\n") + "\n\n" + st.strip("\n") + "\n"
+        listed = set(re.findall(r"^Filename: (.+)$", pk, flags=re.M))
+        lost = sorted(c["file"] for c in current.values() if c["file"] not in listed)
+        if lost:
+            print("!! not in the release or its index, so left out: " + ", ".join(lost))
     open(os.path.join(out_dir, "Packages"), "w").write(pk)
     with gzip.open(os.path.join(out_dir, "Packages.gz"), "wt") as f:
         f.write(pk)
