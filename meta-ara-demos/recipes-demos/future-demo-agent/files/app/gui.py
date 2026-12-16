@@ -6,6 +6,7 @@ Header: the model's state on the Ara240 (loading / ready / offline) and its spee
 Loading screen: over the whole window, with a progress bar, while a demo loads (and while the
 AI model loads onto the Ara240 when the agent starts).
 """
+import html
 import math
 import os
 import subprocess
@@ -20,6 +21,8 @@ from PySide6.QtWidgets import (
     QScroller, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from agent import needs_controller
+from bluetooth import PAIRING_HELP
 from llm_client import LLM_DIR, MODEL_REPO
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -378,6 +381,246 @@ class LoadingScreen(QFrame):
             cb()
 
 
+# ------------------------------------------------------------------------------------ controllers
+class ControllerFlow(QObject):
+    """The game-controller card: before a game, ask whether to bring up Bluetooth; then wait for
+    a paired controller to connect, or search for and pair a new one; then start the game. Each
+    step replaces the card's content. The Bluetooth work (bluetooth.py) runs in threads."""
+    result = Signal(object, object)          # callback, its result (or the exception)
+
+    WAIT_S = 45                              # how long to wait for a paired controller to connect
+    SCAN_S = 10
+
+    def __init__(self, win, c):
+        super().__init__(win)
+        self.win, self.bt = win, win.agent.tools.bt
+        self.demo_id, self.title, self.option = c.get("id"), c.get("title"), c.get("option")
+        self.card = Card()
+        self.body = None
+        self.job = 0                         # a newer step makes older threads stop
+        self.launched = False
+        self.result.connect(lambda cb, r: cb(r))
+        win.active_flow = self
+        st = c.get("status") or {"on": False, "controllers": [], "connected": []}
+        mode = c.get("mode")
+        if mode == "ask":
+            self.show_ask(st)
+        elif mode == "pair":
+            self.show_pair()
+        elif mode == "on":
+            self.after_on(st)
+        else:
+            self.show_status(st)
+
+    # -- helpers ----------------------------------------------------------------------------
+    def active(self):
+        return self.win.active_flow is self
+
+    def _page(self, title):
+        """Clear the card and start a new page: (layout, button row)."""
+        self.job += 1
+        if self.body is not None:
+            self.body.hide()
+            self.body.deleteLater()
+        self.body = QWidget()
+        outer = QVBoxLayout(self.body)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
+        outer.addWidget(_label(title, "cardtitle"))
+        v = QVBoxLayout()                    # the page's content
+        v.setSpacing(8)
+        outer.addLayout(v)
+        row = QHBoxLayout()                  # its buttons, under the content
+        row.addStretch(1)
+        outer.addLayout(row)
+        self.card.v.addWidget(self.body)
+        self.win._scroll_down()
+        return v, row
+
+    def _bg(self, fn, cb):
+        """Run fn() in a thread; cb(result) in the GUI thread, unless a newer step came."""
+        job = self.job
+
+        def work():
+            try:
+                r = fn()
+            except Exception as e:  # noqa: BLE001 - shown on the card
+                r = e
+            try:
+                self.result.emit(lambda res: cb(res) if job == self.job else None, r)
+            except RuntimeError:     # the app is quitting
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _without(self, row):
+        if self.demo_id:
+            row.addWidget(_button("Start without a controller", lambda: self.launch(), None))
+
+    def launch(self):
+        if self.launched or not self.demo_id:
+            return
+        self.launched = True
+        self.win.active_flow = None
+        v, row = self._page(f"Starting {self.title}…")
+        self.win.launch_demo(self.demo_id, self.option)
+
+    def _busy(self, text):
+        v, row = self._page(text)
+        bar = QProgressBar()
+        bar.setRange(0, 0)                   # busy
+        bar.setTextVisible(False)
+        bar.setFixedHeight(10)
+        v.addWidget(bar)
+        return v, row
+
+    # -- pages ------------------------------------------------------------------------------
+    def show_ask(self, st):
+        v, row = self._page(f"🎮  {self.title} is played with a game controller")
+        if st.get("on") and st.get("controllers"):
+            v.addWidget(_label(f"Bluetooth is on. Connect your {st['controllers'][0]['name']} before the game "
+                               "starts?"))
+            yes = "Connect my controller"
+        else:
+            v.addWidget(_label("Turn on Bluetooth so you can connect a wireless controller (Xbox, PlayStation, "
+                               "Switch Pro, 8BitDo…)? You can also play with a USB controller or a keyboard."))
+            yes = "Turn on Bluetooth"
+        self._without(row)
+        row.addWidget(_button(yes, lambda: self.turn_on(), "primary"))
+
+    def turn_on(self):
+        self._busy("Turning on Bluetooth…")
+        print("[gui] bluetooth: turning on", flush=True)
+        self._bg(self.bt.up, self.after_on)
+
+    def after_on(self, st):
+        if isinstance(st, Exception):
+            print(f"[gui] bluetooth: {st}", flush=True)
+            v, row = self._page("⚠  Bluetooth didn't come up")
+            v.addWidget(_label(str(st)))
+            self._without(row)
+            row.addWidget(_button("Try again", lambda: self.turn_on(), "primary"))
+            return
+        if st["connected"]:
+            self.show_connected(st["connected"][0])
+        elif st["controllers"]:
+            self.show_waiting(st)
+        else:
+            self.show_pair(first=True)
+
+    def show_waiting(self, st):
+        names = " or ".join(c["name"] for c in st["controllers"][:2])
+        v, row = self._page(f"🎮  Switch on your {names}")
+        v.addWidget(_label("Press its Xbox, PS or Home button. A paired controller connects by itself; this "
+                           "card goes on when it does."))
+        hint = _label("Waiting for the controller to connect…", "small")
+        v.addWidget(hint)
+        row.addWidget(_button("Pair a different controller", lambda: self.show_pair()))
+        if self.demo_id:
+            row.addWidget(_button(f"Start {self.title} now", lambda: self.launch(), "primary"))
+        job = self.job
+        self._bg(lambda: self.bt.wait_connected(self.WAIT_S, should_stop=lambda: job != self.job
+                                                or not self.active()), self.after_wait)
+
+    def after_wait(self, dev):
+        if isinstance(dev, Exception) or not dev:
+            v, row = self._page("The controller didn't connect")
+            v.addWidget(_label("Make sure it is switched on and charged. If it was paired with another device "
+                               "since, pair it with this board again."))
+            row.addWidget(_button("Pair a controller", lambda: self.show_pair()))
+            self._without(row)
+            row.addWidget(_button("Wait again", lambda: self.show_waiting(self.bt.status()), "primary"))
+            return
+        self.show_connected(dev)
+
+    def show_connected(self, dev):
+        print(f"[gui] bluetooth: {dev['name']} connected", flush=True)
+        if self.demo_id and self.active():
+            v, row = self._page(f"✓  {dev['name']} connected")
+            v.addWidget(_label(f"Starting {self.title}…"))
+            QTimer.singleShot(1200, self.launch)
+        else:
+            v, row = self._page(f"✓  {dev['name']} connected")
+            v.addWidget(_label("Your controller is ready. Start a game from the list on the right."))
+
+    def show_pair(self, first=False):
+        v, row = self._page("🎮  Bluetooth is on: let's pair your controller" if first else
+                            "🎮  Pair a wireless controller")
+        v.addWidget(_label(("No controller is paired with this board yet. " if first else "")
+                           + "Put your controller in pairing mode:"))
+        v.addWidget(_label("\n".join(f"• {n}: {h}." for n, h in PAIRING_HELP), "small"))
+        v.addWidget(_label("Then tap Search.", "small"))
+        self._without(row)
+        row.addWidget(_button("Search for controllers", lambda: self.search(), "primary"))
+
+    def search(self):
+        self._busy(f"Searching for controllers… (about {self.SCAN_S} s)")
+        print("[gui] bluetooth: scanning", flush=True)
+        self._bg(lambda: self.bt.scan(self.SCAN_S), self.show_found)
+
+    def show_found(self, res):
+        if isinstance(res, Exception):
+            v, row = self._page("⚠  The search didn't work")
+            v.addWidget(_label(str(res)))
+            self._without(row)
+            row.addWidget(_button("Search again", lambda: self.search(), "primary"))
+            return
+        ctrls, others = res
+        if ctrls:
+            v, row = self._page("🎮  Found " + ("a controller" if len(ctrls) == 1 else f"{len(ctrls)} controllers"))
+            for d in ctrls:
+                v.addLayout(self._device_row(d, "primary"))
+        else:
+            v, row = self._page("No controllers found")
+            v.addWidget(_label("Check that the controller is in pairing mode (its light flashes quickly) and close "
+                               "to the board, then search again."))
+        if others:
+            v.addWidget(_label("Other devices nearby (pick yours if it isn't listed above):" if ctrls else
+                               "Other devices nearby: pick yours if it is one of these.", "small"))
+            for d in others[:5]:
+                v.addLayout(self._device_row(d))
+        self._without(row)
+        row.addWidget(_button("Search again", lambda: self.search(), None if ctrls else "primary"))
+
+    def _device_row(self, d, style=None):
+        r = QHBoxLayout()
+        r.addWidget(_label(f"{d['name']}   ({d['mac']})", None if style else "small"), 1)
+        r.addWidget(_button("Pair", lambda _=False, d=d: self.pair(d), style))
+        return r
+
+    def pair(self, d):
+        self._busy(f"Pairing with {d['name']}…")
+        print(f"[gui] bluetooth: pairing {d['mac']} ({d['name']})", flush=True)
+        self._bg(lambda: self.bt.pair(d["mac"]), lambda r: self.after_pair(d, r))
+
+    def after_pair(self, d, r):
+        if isinstance(r, Exception):
+            print(f"[gui] bluetooth: pairing failed: {r}", flush=True)
+            v, row = self._page(f"⚠  Couldn't pair with {d['name']}")
+            v.addWidget(_label(str(r)))
+            self._without(row)
+            row.addWidget(_button("Search again", lambda: self.search(), "primary"))
+        elif r["connected"]:
+            self.show_connected(r)
+        else:
+            self.show_waiting({"controllers": [r]})
+
+    def show_status(self, st):
+        if not st["on"]:
+            v, row = self._page("Bluetooth is off")
+            v.addWidget(_label("Turn it on to connect a wireless game controller."))
+            row.addWidget(_button("Turn on Bluetooth", lambda: self.turn_on(), "primary"))
+            return
+        v, row = self._page("Bluetooth is on")
+        if st["controllers"]:
+            for c in st["controllers"]:
+                v.addWidget(_label(f"🎮  {c['name']}: " + ("connected" if c["connected"] else
+                                                           "paired, not connected (switch it on)")))
+        else:
+            v.addWidget(_label("No game controller is paired yet."))
+        row.addWidget(_button("Pair a controller", lambda: self.show_pair(),
+                              None if st["controllers"] else "primary"))
+
+
 # ------------------------------------------------------------------------------------ window
 class AgentWindow(QWidget):
     def __init__(self, agent, registry, connector, windowed=False):
@@ -397,6 +640,7 @@ class AgentWindow(QWidget):
         self.bridge.install.connect(self._on_install)
         self.bridge.load.connect(self._on_load)
         self.boot_done = False       # the start-up loading screen (AI model) was shown or isn't needed
+        self.active_flow = None      # the game-controller card that may still start a game
         agent.llm_ready = lambda: self.llm_state == "ready"
 
         self.setObjectName("root")
@@ -490,7 +734,7 @@ class AgentWindow(QWidget):
 
         # quick questions, three to a row (touch screens may have no keyboard)
         questions = ["What demos are available?", "Are the demos up to date?", "What's the weather?",
-                     "Who is Future Electronics?"]
+                     "What's in the news?", "Who is Future Electronics?"]
         questions += [f"Run {m.get('short_title', m['title'])}" for m in self.reg.visible()[:4]]
         for i in range(0, len(questions), 3):
             chips = QHBoxLayout()
@@ -586,7 +830,8 @@ class AgentWindow(QWidget):
         t = Turn(False, "Hi! I'm the **Future Electronics** demo assistant. I'm Qwen2.5-7B-Instruct running on "
                         "the **NXP Ara240** NPU on this i.MX95 board, with no cloud involved.\n\nAsk me "
                         "*what demos are available*, *are the demos up to date?* or *run Future Beets*. "
-                        "I can also tell you the *weather* and answer questions about *Future Electronics*. "
+                        "I can also tell you the *weather* and the *latest news*, answer questions about *Future Electronics* "
+                        "and *pair a game controller* over Bluetooth. "
                         "You can also use the buttons.")
         self._add(t)
 
@@ -637,7 +882,9 @@ class AgentWindow(QWidget):
         if self.busy:
             return
         if tool == "run_demo":
-            self._open_demo_loading(args["demo"])
+            m = self.reg.demos.get(args["demo"])
+            if not (m and needs_controller(m) and not args.get("skip_ask")):   # a game asks first
+                self._open_demo_loading(args["demo"])
         turn = Turn(False)
         turn.set_hint({"run_demo": "Starting…", "stop_demo": "Stopping…"}.get(tool, "Looking that up…"))
         self._add(turn)
@@ -649,6 +896,22 @@ class AgentWindow(QWidget):
                 self.bridge.event.emit(turn, "card", r.card)
             self.bridge.event.emit(turn, "text", r.lead)
             self.bridge.event.emit(turn, "done", r.lead)
+        threading.Thread(target=work, daemon=True).start()
+
+    def launch_demo(self, demo_id, option=None):
+        """Start a demo from a card (the controller card), even while the agent is answering."""
+        self._open_demo_loading(demo_id)
+        turn = Turn(False)
+        turn.set_hint("Starting…")
+        self._add(turn)
+        args = {"demo": demo_id, "skip_ask": True, **({"option": option} if option else {})}
+
+        def work():
+            r = self.agent.tools.execute("run_demo", args)
+            if r.card:
+                self.bridge.event.emit(turn, "card", r.card)
+            self.bridge.event.emit(turn, "text", r.lead)
+            self.bridge.event.emit(turn, "status", "")
         threading.Thread(target=work, daemon=True).start()
 
     def _on_event(self, turn, kind, data):
@@ -858,11 +1121,15 @@ class AgentWindow(QWidget):
                 v.addLayout(row)
         elif kind == "weather":
             self._weather_card(v, c)
+        elif kind == "news":
+            self._news_card(v, c)
         elif kind == "knowledge":
             for sec in c["sections"]:
                 v.addWidget(_label(sec["title"], "cardtitle"))
                 v.addWidget(_label(sec["text"], "small"))
             v.addWidget(_label("From the Future Electronics information on this board.", "hint"))
+        elif kind == "controller":
+            return ControllerFlow(self, c).card
         elif kind == "error":
             v.addWidget(_label("⚠ " + c.get("message", "error")))
         else:
@@ -907,6 +1174,28 @@ class AgentWindow(QWidget):
             days.addWidget(box, 1)
         v.addLayout(days)
         v.addWidget(_label("Weather data: Open-Meteo.com", "hint"))
+
+    @staticmethod
+    def _news_card(v, c):
+        v.addWidget(_label(f"📰  {c['title']}", "cardtitle"))
+        for i in c["items"]:
+            box = QFrame()
+            box.setObjectName("tile")
+            b = QVBoxLayout(box)
+            b.setContentsMargins(12, 8, 12, 8)
+            b.setSpacing(2)
+            head = QLabel(f"<b>{html.escape(i['title'])}</b>")
+            head.setTextFormat(Qt.RichText)
+            head.setWordWrap(True)
+            b.addWidget(head)
+            meta = "  ·  ".join(x for x in (i.get("source") if i.get("source") != c["source"] else "",
+                                            i.get("age")) if x)
+            if i.get("summary"):
+                b.addWidget(_label(i["summary"], "small"))
+            if meta:
+                b.addWidget(_label(meta, "hint"))
+            v.addWidget(box)
+        v.addWidget(_label(f"Headlines: {c['source']}", "hint"))
 
     def _confirm_install(self, c, card=None):
         """An install needs a tap on Install now: the model can only offer it."""

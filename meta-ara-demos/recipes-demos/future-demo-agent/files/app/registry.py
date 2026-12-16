@@ -27,6 +27,8 @@ Manifest fields (all but id and title optional):
   requires_files   [{"path", "hint"}]: files that must be there before it can start
   conflicts        ids of demos to stop before this one starts
   hidden           true: not offered as a demo (the agent itself), still checked for updates
+  controller       "bluetooth": a game played with a game controller; before starting it the agent
+                   offers to bring up Bluetooth and pair a wireless controller (agent.py)
   order            sort key in lists
   load_seconds     about how long the demo takes to load (for the progress bar; default 10 for
                    gui demos, 45 for web ones)

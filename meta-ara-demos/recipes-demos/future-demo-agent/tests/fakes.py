@@ -178,3 +178,109 @@ class FakeWeatherService:
                           "temperature_2m_min": [-11.0, -9.5, -8.0, -1.0], "precipitation_sum": [4.2, 0, 0, 6.1],
                           "precipitation_probability_max": [90, 20, 0, 75],
                           "wind_speed_10m_max": [30.0, 18.0, 12.0, 25.0]}}
+
+
+class FakeNewsService:
+    """BBC News and Google News RSS answers (a fetch(url) for news.News). NOW is 2026-12-16 12:00 UTC."""
+    NOW = 1797422400.0
+
+    def __init__(self, offline=False):
+        self.offline = offline
+        self.urls = []
+
+    def __call__(self, url):
+        from news import NewsError
+        self.urls.append(url)
+        if self.offline:
+            raise NewsError("the news feed can't be reached (no network)")
+        if "news.google.com" in url:
+            if "xyzzy" in url:
+                return b"<rss version='2.0'><channel><title>none</title></channel></rss>"
+            return """<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+<item><title>NXP launches a new i.MX processor - EE Times</title><source url="https://eetimes.com">EE Times</source>
+<pubDate>Tue, 15 Dec 2026 12:00:00 GMT</pubDate><description>&lt;a href="x"&gt;link&lt;/a&gt;</description></item>
+<item><title>NXP results beat estimates - Reuters</title><source url="https://reuters.com">Reuters</source>
+<pubDate>Wed, 16 Dec 2026 09:00:00 GMT</pubDate></item>
+</channel></rss>""".encode()
+        topic = url.split("/news/")[1].rsplit("rss.xml", 1)[0].strip("/") or "top"
+        return f"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>BBC</title>
+<item><title><![CDATA[First {topic} story]]></title><description><![CDATA[What happened <b>today</b> &amp; why.]]></description>
+<pubDate>Wed, 16 Dec 2026 11:35:00 GMT</pubDate></item>
+<item><title><![CDATA[Second {topic} story]]></title><description><![CDATA[More.]]></description>
+<pubDate>Wed, 16 Dec 2026 09:00:00 GMT</pubDate></item>
+<item><title><![CDATA[Third {topic} story]]></title><description></description>
+<pubDate>Sun, 13 Dec 2026 12:00:00 GMT</pubDate></item>
+</channel></rss>""".encode()
+
+
+class FakeBluez:
+    """modprobe, systemctl and bluetoothctl for bluetooth.Bluetooth: Bluetooth(run=fake,
+    sys_dir=fake.sys_dir). Starts with the driver not loaded, like a board after boot."""
+
+    def __init__(self, sys_dir, paired=(), nearby=()):
+        self.sys_dir = sys_dir
+        self.powered = False
+        self.modprobe_fails = False
+        self.pair_fails = False
+        self.calls = []
+        # mac -> {name, icon, paired, trusted, connected}; nearby ones show up after a scan
+        self.devices = {d["mac"]: dict({"icon": "", "paired": False, "trusted": False, "connected": False}, **d)
+                        for d in paired}
+        self.nearby = [dict({"icon": "", "paired": False, "trusted": False, "connected": False}, **d)
+                       for d in nearby]
+
+    def adapter(self):
+        return os.path.exists(os.path.join(self.sys_dir, "hci0"))
+
+    def __call__(self, cmd, timeout=15):
+        self.calls.append(cmd)
+        if cmd[0] == "modprobe":
+            if self.modprobe_fails:
+                return 1, "modprobe: FATAL: Module btnxpuart not found"
+            os.makedirs(os.path.join(self.sys_dir, "hci0"), exist_ok=True)
+            return 0, ""
+        if cmd[0] == "systemctl":
+            return 0, ""
+        assert cmd[0] == "bluetoothctl", cmd
+        args = [a for a in cmd[1:]]
+        if args[0] == "--timeout":
+            args = args[2:]
+        if not self.adapter():
+            return 1, "No default controller available\n"
+        sub = args[0]
+        if sub == "show":
+            return 0, f"Controller 7C:B8:DA:FF:CE:F3 (public)\n\tPowered: {'yes' if self.powered else 'no'}\n"
+        if sub == "power":
+            self.powered = True
+            return 0, "\x1b[0;94m[CHG]\x1b[0m Controller 7C:B8:DA:FF:CE:F3 Powered: yes\nChanging power on succeeded\n"
+        if sub == "pairable":
+            return 0, "Changing pairable on succeeded\n"
+        if sub == "scan":
+            for d in self.nearby:
+                self.devices.setdefault(d["mac"], dict(d))
+            return 0, "Discovery started\n"
+        if sub == "devices":
+            devs = [d for d in self.devices.values() if len(args) == 1 or d["paired"]]
+            return 0, "".join(f"Device {d['mac']} {d['name']}\n" for d in devs)
+        mac = args[1] if len(args) > 1 else ""
+        d = self.devices.get(mac)
+        if sub == "info":
+            if not d:
+                return 1, f"Device {mac} not available\n"
+            yn = lambda b: "yes" if b else "no"  # noqa: E731
+            return 0, (f"Device {mac} (public)\n\tName: {d['name']}\n\tAlias: {d['name']}\n"
+                       + (f"\tIcon: {d['icon']}\n" if d["icon"] else "")
+                       + f"\tPaired: {yn(d['paired'])}\n\tBREDR.Paired: no\n\tLE.Paired: {yn(d['paired'])}\n"
+                       f"\tTrusted: {yn(d['trusted'])}\n\tConnected: {yn(d['connected'])}\n")
+        if sub == "pair":
+            if not d or self.pair_fails:
+                return 1, f"Attempting to pair with {mac}\nFailed to pair: org.bluez.Error.AuthenticationFailed\n"
+            d["paired"] = True
+            return 0, f"Attempting to pair with {mac}\nPairing successful\n"
+        if sub == "trust" and d:
+            d["trusted"] = True
+            return 0, "trust succeeded\n"
+        if sub == "connect" and d:
+            d["connected"] = True
+            return 0, "Connection successful\n"
+        return 1, "error\n"

@@ -300,12 +300,36 @@ sent. The place used when a question names none is `AGENT_WEATHER_LOCATION` (def
 are emoji, drawn with the Noto Color Emoji font (`ttf-noto-emoji-color` from meta-oe, pulled in by the
 package).
 
+**News.** `get_news` reads public RSS feeds (free, no API key; the board needs internet) and shows
+the latest headlines as a card, with a one-line summary and how long ago each story was published.
+World news comes from BBC News by default, and a topic or region ("tech news", "Canadian news",
+"news from Europe") uses that BBC News feed. News *about* something ("any news about NXP?") is a
+Google News search: only those words are sent. `AGENT_NEWS_FEED` replaces the world-news feed,
+`AGENT_NEWS_REGION` picks the Google News edition (default `CA:en`) and `AGENT_NEWS_SEARCH_URL` the
+search feed (in `/etc/default/future-demo-agent`). Headlines are kept for 10 minutes.
+
 **Future Electronics questions.** `about_future_electronics` finds the one or two best-matching sections
 of `files/knowledge/future-electronics.md` (installed to `/usr/share/ara-demos/knowledge/`); the model
 answers from them only (`AGENT_ANSWER_TOKENS`, default 110) and the card shows them. Keep the file
 accurate and add to it: one `## ` section per topic, a few sentences each, with a `Keywords:` line. On a
 board, a file of the same name in `/etc/ara-demos/knowledge/` replaces it and other `*.md` files there
 are added.
+
+**Bluetooth and game controllers.** On the FRDM-IMX95 boards Bluetooth is on the NXP IW612 Wi-Fi /
+Bluetooth chip behind a UART, and NXP's images blacklist its driver, `btnxpuart`
+(`/etc/modprobe.d/blacklist.conf`), so there is no `hci0` after boot and `bluetooth.service` doesn't
+start. `bluetooth_on` ("turn on Bluetooth") loads the driver by name (`modprobe btnxpuart`; a
+blacklist only stops automatic loading), waits for `hci0`, starts `bluetooth.service` and powers the
+adapter on, in about 2 s. `bluetooth_status` lists the paired game controllers and `pair_controller`
+shows how to put a controller in pairing mode, searches (10 s), and pairs, trusts and connects the one
+picked, all on a card (`files/app/bluetooth.py`, using `bluetoothctl`). Paired controllers are kept by
+bluetoothd, so after that a controller connects by itself when it is switched on.
+
+A demo whose manifest has `"controller": "bluetooth"` (the games of meta-future-fun) is not started
+at once unless a controller is already connected: a card asks **Turn on Bluetooth** or **Start without a
+controller**. After a yes it waits for a paired controller to connect (then starts the game), or, if
+none is paired, walks through pairing one. Don't unload `btnxpuart` (`rmmod`): loading it again then
+fails (the chip stays at the driver's fast baud rate) until the board is restarted.
 
 **Adding a demo.** Add `recipes-demos/future-demo-agent/files/demos.d/<id>.json` (or drop one in
 `/etc/ara-demos/demos.d/` on a board). The fields are described at the top of `files/app/registry.py`;
@@ -361,6 +385,23 @@ in `/etc/future-snow-finder/resorts.json`. A resort not in the list is looked up
 Open-Meteo's geocoding, and its card says so. Open-Meteo's free service is for non-commercial use
 and allows 10,000 calls a day per internet address; a refresh is about 155 calls. Settings:
 `/etc/default/future-snow-finder` (units, refresh, connector).
+
+**Is it open?** Ask "is Zermatt open?", "are the lifts running at Verbier?" or "which resorts are
+open in Europe?". Reports and the top 5 show a green **Open** (lifts running / total) or red
+**Closed** badge from live lift status, by `lifts.py`:
+
+* [LiftRadar](https://liftradar.eu/api) (on): about 1,000 resorts in Europe, from the resorts' own
+  reports, updated about three times a day; read at most once an hour. CC BY 4.0, credited on
+  screen; LiftRadar asks commercial users to get in touch.
+* [status.live](https://status.live) (**off**; `SNOW_STATUSLIVE=1`): about 380 resorts in North
+  America, Europe, Japan and Australia, checked about every 90 minutes. Its
+  [terms](https://status.live/terms) allow personal and non-commercial use only; a company's demo
+  or AI assistant needs a licence from them first.
+
+A resort is matched to a source by distance and name; `"liftradar": "fr/avoriaz"` or
+`"statuslive": "palisades"` in `resorts.json` pins the entry (`false`: none). A report older than
+36 hours, or a resort no source covers, gets "no live lift report: usually open/closed now", marked
+as an estimate. Today LiftRadar covers 56 of the 155 resorts; with status.live, 123.
 
 Tests run on a PC with a fake connector and a fake Open-Meteo:
 `python3 -m unittest discover -s recipes-demos/future-snow-finder/tests`, and

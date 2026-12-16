@@ -2,8 +2,10 @@ SUMMARY = "Future Electronics Ara240 Demo Agent: AI front end for the i.MX95 + N
 DESCRIPTION = "Qt (PySide6) app for the Weston display: an AI agent, Qwen2.5-7B-Instruct running on the \
 Ara240 through the eIQ AAF Connector, that says which demos of this layer are on the board, checks the \
 update feed (ara-demos-update) to see whether they are up to date, and starts and stops them. It also \
-gives the weather (Open-Meteo) and answers questions about Future Electronics from \
-/usr/share/ara-demos/knowledge. The demos it knows are JSON manifests in /usr/share/ara-demos/demos.d \
+gives the weather (Open-Meteo) and the latest news headlines (BBC News and \
+Google News RSS), answers questions about Future Electronics from \
+/usr/share/ara-demos/knowledge, and brings up Bluetooth (btnxpuart) to pair wireless game controllers \
+for the games. The demos it knows are JSON manifests in /usr/share/ara-demos/demos.d \
 (add one per new demo)."
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
@@ -33,7 +35,7 @@ do_compile[noexec] = "1"
 
 do_install() {
     install -d ${D}${APPDIR}/assets
-    for f in demo_agent.py agent.py gui.py registry.py llm_client.py weather.py knowledge.py; do
+    for f in demo_agent.py agent.py gui.py registry.py llm_client.py weather.py news.py knowledge.py bluetooth.py; do
         install -m 0644 ${S}/app/$f ${D}${APPDIR}/
     done
     install -m 0644 ${S}/app/assets/future_electronics_logo.svg ${D}${APPDIR}/assets/
@@ -87,3 +89,6 @@ RDEPENDS:${PN} = " \
     qtsvg-plugins \
     ttf-noto-emoji-color \
 "
+# bluetoothctl and modprobe, for bringing up Bluetooth and pairing game controllers (bluetooth.py);
+# without them the agent works, only the Bluetooth part doesn't
+RRECOMMENDS:${PN} += "bluez5 kmod"

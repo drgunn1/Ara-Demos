@@ -1,0 +1,42 @@
+From: Future Electronics Ara240 demos
+Subject: [PATCH] wayland: don't loop updating the cursor on leave/enter of the same output
+
+The cursor surface updated the cursor on every screensChanged. Weston 15 sends
+wl_surface.leave and wl_surface.enter for a cursor surface after each commit,
+so every update caused another one: the client and Weston ran at 100 % CPU and
+the client's memory grew by about 15 MB/s, freezing its window. Seen on an
+i.MX95 board (Weston 15.0.1, Qt 6.11.2) once the pointer passed over a widget
+with a non-arrow cursor. Update the cursor only when the output scale changes.
+
+Upstream-Status: Pending
+
+--- a/src/plugins/platforms/wayland/qwaylandcursorsurface_p.h	2026-12-16 10:04:15.763968687 -0700
++++ b/src/plugins/platforms/wayland/qwaylandcursorsurface_p.h	2026-12-16 10:04:15.763968687 -0700
+@@ -20,7 +20,18 @@
+     explicit CursorSurface(InputDevice *pointer, QWaylandDisplay *display)
+         : QWaylandSurface(display), m_pointer(pointer)
+     {
+-        connect(this, &QWaylandSurface::screensChanged, m_pointer, &InputDevice::updateCursor);
++        // Only the cursor's scale depends on the outputs the cursor is on. Weston 15 sends
++        // wl_surface.leave and wl_surface.enter for the cursor surface after each of its commits;
++        // updating the cursor then commits again, so client and compositor loop forever (100 %
++        // CPU in both, the client's memory growing). Update the cursor only when the scale of
++        // the outputs it is on changes (and not while it is on none, between leave and enter).
++        connect(this, &QWaylandSurface::screensChanged, m_pointer, [this] {
++            const int scale = outputScale();
++            if (scale > 0 && scale != m_outputScale) {
++                m_outputScale = scale;
++                m_pointer->updateCursor();
++            }
++        });
+     }
+ 
+     void reset()
+@@ -71,6 +82,7 @@
+     InputDevice *m_pointer = nullptr;
+     uint m_setSerial = 0;
+     QPoint m_hotspot;
++    int m_outputScale = 0;  // the output scale the cursor was last updated for
+ };
+ 
+ #endif // QT_CONFIG(cursor)

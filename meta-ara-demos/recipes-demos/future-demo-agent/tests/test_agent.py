@@ -1,11 +1,13 @@
 """Tests of the demo agent off the board:  python3 -m unittest discover -s tests -v"""
 import json
 import os
+import shutil
+import tempfile
 import unittest
 from unittest import mock
 
 os.environ["AGENT_START_CHECK_S"] = "0"
-from fakes import DEMOS_D, FakeConnector, FakeSystem, FakeUpdater, FakeWeatherService  # noqa: E402
+from fakes import DEMOS_D, FakeBluez, FakeConnector, FakeSystem, FakeNewsService, FakeUpdater, FakeWeatherService  # noqa: E402
 
 import agent as agent_mod  # noqa: E402
 import registry as registry_mod  # noqa: E402
@@ -14,6 +16,8 @@ from llm_client import Connector  # noqa: E402
 from registry import Registry  # noqa: E402
 from knowledge import Knowledge  # noqa: E402
 from weather import Weather  # noqa: E402
+from news import News, age  # noqa: E402
+from bluetooth import Bluetooth, BluetoothError  # noqa: E402
 
 
 def make(installed=None, updater=None, llm_state="ready"):
@@ -22,7 +26,8 @@ def make(installed=None, updater=None, llm_state="ready"):
     fake = FakeConnector(llm_state)
     conn = Connector(fake.url)
     ag = Agent(reg, conn, llm_ready=lambda: conn.model_state() == "ready",
-               weather=Weather(fetch=FakeWeatherService(), default_location="Montreal"))
+               weather=Weather(fetch=FakeWeatherService(), default_location="Montreal"),
+               news=News(fetch=FakeNewsService(), now=lambda: FakeNewsService.NOW))
     return ag, reg, sysm, fake, conn
 
 
@@ -409,3 +414,205 @@ class TestWeatherAndCompany(unittest.TestCase):
         self.assertEqual(cards[0]["type"], "knowledge")
         self.assertIn("Pointe-Claire", cards[0]["sections"][0]["text"])
         self.assertTrue(reply.startswith("Future Electronics has its headquarters"))
+
+
+class TestNews(unittest.TestCase):
+    def setUp(self):
+        self.ag, self.reg, self.sysm, self.fake, self.conn = make()
+
+    def tearDown(self):
+        self.fake.close()
+
+    def test_routes(self):
+        cases = {
+            "What's in the news?": ("get_news", {}),
+            "latest news": ("get_news", {}),
+            "Show me the headlines": ("get_news", {}),
+            "global news please": ("get_news", {}),
+            "What's happening in the world?": ("get_news", {}),
+            "tech news": ("get_news", {"topic": "technology"}),
+            "business headlines": ("get_news", {"topic": "business"}),
+            "Canadian news": ("get_news", {"topic": "us & canada"}),
+            "news from Europe": ("get_news", {"topic": "europe"}),
+            "Any news about NXP?": ("get_news", {"query": "NXP"}),
+            "NXP news": ("get_news", {"query": "NXP"}),
+            "news about Future Electronics": ("get_news", {"query": "Future Electronics"}),
+            "what's new?": ("check_updates", {}),
+            "are there newer versions of the demos?": ("check_updates", {}),
+        }
+        for q, want in cases.items():
+            self.assertEqual(route(q, self.reg), want, q)
+
+    def test_headlines(self):
+        svc = FakeNewsService()
+        n = News(fetch=svc, now=lambda: FakeNewsService.NOW)
+        rep = n.headlines()
+        self.assertEqual(svc.urls[-1], "https://feeds.bbci.co.uk/news/world/rss.xml")
+        self.assertEqual((rep["title"], rep["source"], rep["topic"]), ("World news", "BBC News", "world"))
+        self.assertEqual([i["title"] for i in rep["items"]][0], "First world story")
+        self.assertEqual(rep["items"][0]["summary"], "What happened today & why.")
+        self.assertEqual([i["age"] for i in rep["items"]], ["25 min ago", "3 h ago", "3 days ago"])
+        n.headlines()
+        self.assertEqual(len(svc.urls), 1)                       # cached
+        self.assertEqual(n.headlines("tech")["items"][0]["title"], "First technology story")
+        self.assertEqual(n.headlines(query="technology")["topic"], "technology")
+        rep = n.headlines(query="NXP")
+        self.assertIn("news.google.com/rss/search?q=NXP&", svc.urls[-1])
+        self.assertEqual([(i["title"], i["source"]) for i in rep["items"]],
+                         [("NXP results beat estimates", "Reuters"), ("NXP launches a new i.MX processor", "EE Times")])
+        self.assertIn("1. NXP results beat estimates [Reuters], 3 h ago", News.summary(rep))
+        self.assertEqual(age(FakeNewsService.NOW - 30, FakeNewsService.NOW), "just now")
+
+    def test_news_question(self):
+        self.fake.replies = ["Here's what's making headlines around the world right now."]
+        reply, shown, cards, _ = collect(self.ag, "What's in the news today?")
+        self.assertEqual(cards[0]["type"], "news")
+        self.assertEqual(len(cards[0]["items"]), 3)
+        self.assertIn("First world story", self.fake.requests[0]["messages"][-1]["content"])
+        self.assertEqual(reply, "Here's what's making headlines around the world right now.")
+
+    def test_news_without_model(self):
+        self.fake.state = "loading"
+        reply, _, cards, _ = collect(self.ag, "any news about NXP?")
+        self.assertEqual(cards[0]["type"], "news")
+        self.assertEqual(reply, "Here's the latest news about NXP.")
+
+    def test_news_errors(self):
+        self.ag.tools.news = News(fetch=FakeNewsService(offline=True))
+        self.fake.replies = ["Sorry, I can't reach the news right now."]
+        _, _, cards, _ = collect(self.ag, "latest headlines")
+        self.assertEqual(cards[0]["type"], "error")
+        self.assertIn("can't be reached", cards[0]["message"])
+        self.ag.tools.news = News(fetch=FakeNewsService())
+        r = self.ag.tools.execute("get_news", {"query": "xyzzy"})
+        self.assertIn("found no news about xyzzy", r.lead)
+
+
+XBOX = {"mac": "5C:BA:37:8C:FA:86", "name": "Xbox Wireless Controller", "icon": "input-gaming"}
+GAME = {"id": "test-game", "title": "Test Game", "summary": "a game", "kind": "gui", "controller": "bluetooth",
+        "main_package": "test-game", "command": ["/usr/bin/test-game"], "aliases": ["test game"]}
+
+
+class TestBluetooth(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.sys_dir = os.path.join(self.tmp, "sys")
+        os.makedirs(self.sys_dir)
+        demos = os.path.join(self.tmp, "demos.d")
+        os.makedirs(demos)
+        with open(os.path.join(demos, "test-game.json"), "w") as f:
+            json.dump(GAME, f)
+        self.bluez = FakeBluez(self.sys_dir, nearby=[
+            dict(XBOX, mac="AA:BB:CC:DD:EE:01", name="Xbox Wireless Controller"),
+            {"mac": "AA:BB:CC:DD:EE:02", "name": "HP OfficeJet 250"},
+            {"mac": "AA:BB:CC:DD:EE:03", "name": "AA-BB-CC-DD-EE-03"},        # no name: left out
+            {"mac": "AA:BB:CC:DD:EE:04", "name": "8BitDo Pro 2"}])            # a controller by its name
+        self.bt = Bluetooth(run=self.bluez, sys_dir=self.sys_dir, sleep=lambda s: None)
+        self.sysm = FakeSystem(dict(FakeSystem().installed, **{"test-game": "1.0-r0"}))
+        self.reg = Registry(dirs=[DEMOS_D, demos], runner=self.sysm, updater_module=FakeUpdater())
+        self.fake = FakeConnector("loading")
+        conn = Connector(self.fake.url)
+        self.ag = Agent(self.reg, conn, llm_ready=lambda: conn.model_state() == "ready",
+                        weather=Weather(fetch=FakeWeatherService()), bluetooth=self.bt)
+
+    def tearDown(self):
+        self.fake.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def started(self):
+        return [c for c in self.sysm.calls if c[0] == "systemd-run"]
+
+    def test_up_loads_the_driver(self):
+        self.assertFalse(self.bt.status()["on"])
+        st = self.bt.up()
+        self.assertTrue(st["on"])
+        self.assertIn(["modprobe", "btnxpuart"], self.bluez.calls)
+        self.assertIn(["systemctl", "start", "bluetooth.service"], self.bluez.calls)
+        self.bt.up()                                              # already up: no second modprobe
+        self.assertEqual(sum(1 for c in self.bluez.calls if c[0] == "modprobe"), 1)
+
+    def test_up_driver_fails(self):
+        self.bluez.modprobe_fails = True
+        with self.assertRaises(BluetoothError) as e:
+            self.bt.up()
+        self.assertIn("btnxpuart", str(e.exception))
+
+    def test_scan_and_pair(self):
+        self.bt.up()
+        ctrls, others = self.bt.scan(1)
+        self.assertEqual([d["name"] for d in ctrls], ["Xbox Wireless Controller", "8BitDo Pro 2"])
+        self.assertEqual([d["name"] for d in others], ["HP OfficeJet 250"])
+        d = self.bt.pair("aa:bb:cc:dd:ee:01")
+        self.assertTrue(d["paired"] and d["trusted"] and d["connected"])
+        st = self.bt.status()
+        self.assertEqual([c["name"] for c in st["connected"]], ["Xbox Wireless Controller"])
+        self.assertEqual(len(self.bt.scan(1)[0]), 1)              # a paired one isn't offered again
+
+    def test_pair_fails(self):
+        self.bt.up()
+        self.bt.scan(1)
+        self.bluez.pair_fails = True
+        with self.assertRaises(BluetoothError) as e:
+            self.bt.pair("AA:BB:CC:DD:EE:01")
+        self.assertIn("AuthenticationFailed", str(e.exception))
+        with self.assertRaises(BluetoothError):
+            self.bt.pair("not a mac")
+
+    def test_routes(self):
+        cases = {
+            "Turn on Bluetooth": "bluetooth_on",
+            "can you bring up the bluetooth interface?": "bluetooth_on",
+            "load the btnxpuart module": "bluetooth_on",
+            "Is Bluetooth on?": "bluetooth_status",
+            "is my controller connected?": "bluetooth_status",
+            "Pair my Xbox controller": "pair_controller",
+            "How do I connect a game controller?": "pair_controller",
+            "add a gamepad": "pair_controller",
+        }
+        for q, tool in cases.items():
+            self.assertEqual(route(q, self.reg)[0], tool, q)
+        self.assertEqual(route("play test game", self.reg), ("run_demo", {"demo": "test-game"}))
+
+    def test_game_asks_first(self):
+        with SystemdHere():
+            reply, _, cards, _ = collect(self.ag, "play test game")
+        self.assertEqual(cards[0]["type"], "controller")
+        self.assertEqual(cards[0]["mode"], "ask")
+        self.assertEqual(cards[0]["id"], "test-game")
+        self.assertIn("turn on Bluetooth", reply)
+        self.assertEqual(self.started(), [])                      # not started yet
+        self.assertNotIn(["modprobe", "btnxpuart"], self.bluez.calls)   # nothing changed without a yes
+
+    def test_game_starts_with_skip_ask_or_a_connected_controller(self):
+        with SystemdHere():
+            r = self.ag.tools.execute("run_demo", {"demo": "test-game", "skip_ask": True})
+            self.assertEqual(r.card["type"], "action")
+            self.assertEqual(len(self.started()), 1)
+            self.ag.tools.execute("stop_demo", {"demo": "test-game"})
+            self.bluez.devices[XBOX["mac"]] = dict(XBOX, paired=True, trusted=True, connected=True)
+            self.bt.up()
+            r = self.ag.tools.execute("run_demo", {"demo": "test-game"})
+            self.assertEqual(r.card["type"], "action")              # a controller is connected: no question
+            self.assertEqual(len(self.started()), 2)
+
+    def test_other_demos_dont_ask(self):
+        with SystemdHere():
+            r = self.ag.tools.execute("run_demo", {"demo": "future-beets"})
+        self.assertEqual(r.card["type"], "action")
+        self.assertFalse(any(c[0] == "bluetoothctl" for c in self.bluez.calls))
+
+    def test_bluetooth_tools(self):
+        r = self.ag.tools.execute("bluetooth_status", {})
+        self.assertIn("off", r.lead)
+        r = self.ag.tools.execute("bluetooth_on", {})
+        self.assertEqual(r.card["mode"], "on")
+        self.assertIn("No game controller is paired", r.lead)
+        r = self.ag.tools.execute("pair_controller", {})
+        self.assertEqual(r.card["mode"], "pair")
+        self.assertIn("pairing mode", r.lead)
+        self.bluez.modprobe_fails = True
+        self.bluez.powered = False
+        shutil.rmtree(os.path.join(self.sys_dir, "hci0"))
+        r = self.ag.tools.execute("bluetooth_on", {})
+        self.assertEqual(r.card["type"], "error")
+        self.assertIn("couldn't turn on Bluetooth", r.lead)

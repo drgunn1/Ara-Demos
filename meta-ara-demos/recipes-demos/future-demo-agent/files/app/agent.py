@@ -13,6 +13,9 @@ How a question is answered
      Future Electronics are answered by the model from the matching sections of the knowledge
      files (knowledge.py), which are shown as a card too. Without the model (still loading,
      or not answering) the agent still answers clear requests, from the tool results alone.
+  4. Games played with a game controller (manifest "controller": "bluetooth") are not started
+     at once: the screen first asks whether to bring up Bluetooth for a wireless controller and,
+     if no controller is paired yet, helps pair one (bluetooth.py does the work).
 
 AGENT_ROUTER=0 sends everything to the model; AGENT_COMMENT=0 skips the model's comment after a
 routed tool.
@@ -22,13 +25,16 @@ import os
 import re
 import time
 
+from bluetooth import PAIRING_HELP, Bluetooth, BluetoothError
 from knowledge import Knowledge
 from llm_client import MAX_PROMPT_TOKENS, LLMError
+from news import News, NewsError, topic_of
 from weather import Weather, WeatherError
 
 TOOL_NAMES = ("list_demos", "demo_info", "check_updates", "run_demo", "stop_demo", "install_updates",
-              "get_weather", "about_future_electronics")
-TOOL_ARGS = ("demo", "option", "location", "question")
+              "get_weather", "get_news", "about_future_electronics", "bluetooth_status", "bluetooth_on", "pair_controller")
+# skip_ask is not offered to the model: the screen's "start without/with a controller" buttons use it
+TOOL_ARGS = ("demo", "option", "location", "question", "topic", "query", "skip_ask")
 USE_ROUTER = os.environ.get("AGENT_ROUTER", "1") != "0"
 USE_COMMENT = os.environ.get("AGENT_COMMENT", "1") != "0"
 MAX_TOOL_ROUNDS = 3
@@ -41,6 +47,19 @@ COMMENT_TOKENS = int(os.environ.get("AGENT_COMMENT_TOKENS", "60"))
 # answers about Future Electronics are written by the model (the card shows the source meanwhile)
 ANSWER_TOKENS = int(os.environ.get("AGENT_ANSWER_TOKENS", "110"))
 UPDATE_CHECK_MAX_AGE = 600   # s: install_updates reuses a check this recent
+
+
+def needs_controller(m):
+    """Is this demo a game played with a (Bluetooth) game controller?"""
+    return m.get("controller") == "bluetooth"
+
+
+def _controllers_text(st):
+    if not st["on"]:
+        return "Bluetooth is off"
+    names = [c["name"] + (" (connected)" if c["connected"] else " (paired, not connected)")
+             for c in st["controllers"]]
+    return "Bluetooth is on. Game controllers: " + (", ".join(names) if names else "none paired")
 
 
 def _fn(name, desc, props=None, required=()):
@@ -60,10 +79,12 @@ class ToolResult:
 
 # ---------------------------------------------------------------------------------- tools
 class Tools:
-    def __init__(self, registry, weather=None, knowledge=None):
+    def __init__(self, registry, weather=None, knowledge=None, bluetooth=None, news=None):
         self.reg = registry
         self.weather = weather or Weather()
+        self.news = news or News()
         self.knowledge = knowledge or Knowledge()
+        self.bt = bluetooth or Bluetooth()
         self.last_check = None      # (time, result of check_updates)
 
     def schemas(self):
@@ -83,9 +104,21 @@ class Tools:
             _fn("get_weather", "Current weather and the forecast for the next days.",
                 {"location": {"type": "string", "description": "city, e.g. 'Toronto' or 'Paris, France'; "
                               "leave out for the local weather"}}),
+            _fn("get_news", "The latest news headlines: world news by default, a topic or region, or news "
+                "about something.",
+                {"topic": {"type": "string", "enum": ["world", "top", "business", "technology", "science",
+                                                      "health", "entertainment", "us & canada", "europe",
+                                                      "asia", "africa", "middle east", "latin america", "uk"],
+                           "description": "leave out for world news"},
+                 "query": {"type": "string", "description": "a company, person or subject to find news "
+                           "about, e.g. 'NXP'; leave out for general news"}}),
             _fn("about_future_electronics", "Facts about Future Electronics (the company that made these "
                 "demos): history, owner, locations, products, services, contact.",
                 {"question": {"type": "string", "description": "the user's question"}}, ["question"]),
+            _fn("bluetooth_status", "Is Bluetooth on, and which wireless game controllers are paired or connected?"),
+            _fn("bluetooth_on", "Turn on Bluetooth (loads the btnxpuart driver) so a wireless game controller "
+                "can connect."),
+            _fn("pair_controller", "Help the user pair (connect) a new wireless game controller over Bluetooth."),
         ]
 
     def execute(self, name, args):
@@ -101,6 +134,12 @@ class Tools:
         except WeatherError as e:
             return ToolResult(name, args, f"error: {e}", {"type": "error", "message": f"Weather: {e}"},
                               f"Sorry, I couldn't get the weather: {e}.")
+        except NewsError as e:
+            return ToolResult(name, args, f"error: {e}", {"type": "error", "message": f"News: {e}"},
+                              f"Sorry, I couldn't get the news: {e}.")
+        except BluetoothError as e:
+            return ToolResult(name, args, f"error: {e}", {"type": "error", "message": f"Bluetooth: {e}"},
+                              f"Sorry, I couldn't turn on Bluetooth: {e}")
         except Exception as e:  # noqa: BLE001 - a tool failure must not end the conversation
             return ToolResult(name, args, f"error: {e}", {"type": "error", "message": str(e)},
                               f"Something went wrong: {e}")
@@ -165,8 +204,22 @@ class Tools:
         return ToolResult("check_updates", {}, llm, dict(res, type="updates"), lead,
                           lead + ("\n\n" + md if md else ""))
 
-    def _run_demo(self, demo, option=None):
+    def _run_demo(self, demo, option=None, skip_ask=False):
         m = self._demo(demo)
+        if needs_controller(m) and not skip_ask and self.reg.run_state(m) not in ("running", "starting"):
+            st = self.bt.status()
+            if not st["connected"]:
+                # ask on screen first: bring up Bluetooth (and pair a controller) or start without
+                args = {"demo": m["id"], **({"option": option} if option else {})}
+                lead = (f"{m['title']} is played with a game controller. Do you want to "
+                        + ("connect your wireless controller" if st["on"] else "turn on Bluetooth")
+                        + " first? Choose on the screen.")
+                return ToolResult("run_demo", args,
+                                  f"not started yet: waiting for the user to choose on screen whether to "
+                                  f"{'connect' if st['on'] else 'turn on Bluetooth for'} a wireless game "
+                                  f"controller before starting {m['title']}. {_controllers_text(st)}.",
+                                  {"type": "controller", "mode": "ask", "id": m["id"], "title": m["title"],
+                                   "option": option, "status": st}, lead)
         opts = [option] if option else []
         r = self.reg.start(m["id"], opts)
         card = dict(r, type="action", action="run", title=m["title"])
@@ -189,6 +242,18 @@ class Tools:
         return ToolResult("get_weather", {"location": location} if location else {},
                           self.weather.summary(rep), dict(rep, type="weather"), lead, lead + "\n\n" + md)
 
+    def _get_news(self, topic=None, query=None):
+        rep = self.news.headlines(topic, query)
+        args = {k: v for k, v in (("topic", topic), ("query", query)) if v}
+        if rep["query"]:
+            lead = f"Here's the latest news about {rep['query']}."
+        else:
+            what = (rep["title"][0].lower() + rep["title"][1:]).replace(" news", " headlines")
+            lead = f"Here are the latest {what} from {rep['source']}."
+        md = "\n".join(f"- {i['title']}" for i in rep["items"][:5])
+        return ToolResult("get_news", args, self.news.summary(rep), dict(rep, type="news"), lead,
+                          lead + "\n\n" + md)
+
     def _about_future_electronics(self, question=""):
         secs = self.knowledge.search(question or "Future Electronics")
         if not secs:
@@ -202,6 +267,39 @@ class Tools:
         return ToolResult("about_future_electronics", {"question": question}, llm,
                           {"type": "knowledge", "sections": [{"title": s["title"], "text": s["text"]} for s in secs]},
                           lead, "\n\n".join(f"**{s['title']}**: {s['text']}" for s in secs))
+
+    def _bluetooth_status(self):
+        st = self.bt.status()
+        if not st["on"]:
+            lead = "Bluetooth is off. Ask me to turn it on to connect a wireless controller."
+        elif st["connected"]:
+            lead = f"Bluetooth is on and your {st['connected'][0]['name']} is connected."
+        elif st["controllers"]:
+            lead = (f"Bluetooth is on. Your {st['controllers'][0]['name']} is paired but not connected: "
+                    "switch it on to connect it.")
+        else:
+            lead = "Bluetooth is on, but no game controller is paired yet."
+        return ToolResult("bluetooth_status", {}, _controllers_text(st),
+                          {"type": "controller", "mode": "status", "status": st}, lead)
+
+    def _bluetooth_on(self):
+        st = self.bt.up()
+        if st["connected"]:
+            lead = f"Bluetooth is on and your {st['connected'][0]['name']} is connected."
+        elif st["controllers"]:
+            lead = f"Bluetooth is on. Switch on your {st['controllers'][0]['name']} and it connects by itself."
+        else:
+            lead = "Bluetooth is on. No game controller is paired yet: I can help you pair one."
+        return ToolResult("bluetooth_on", {}, "ok: " + _controllers_text(st),
+                          {"type": "controller", "mode": "on", "status": st}, lead)
+
+    def _pair_controller(self):
+        st = self.bt.up()
+        steps = "; ".join(f"{n}: {h}" for n, h in PAIRING_HELP[:2])
+        lead = ("Put your controller in pairing mode, then tap **Search for controllers**. " + steps + ".")
+        return ToolResult("pair_controller", {}, "Bluetooth is on; the screen shows how to put a controller in "
+                          "pairing mode and a Search button. " + _controllers_text(st),
+                          {"type": "controller", "mode": "pair", "status": st}, lead)
 
     def _install_updates(self):
         if self.last_check and time.monotonic() - self.last_check[0] < UPDATE_CHECK_MAX_AGE \
@@ -239,6 +337,18 @@ _PLACE = re.compile(r"\b(?:in|at|for|near|around)\s+([a-z][a-z .,'-]*?)\s*"
                     r"(?:\b(?:today|tomorrow|tonight|now|right now|this|next|on|later|currently)\b|[?!.]|$)")
 _NOT_PLACE = re.compile(r"^(the )?(today|tomorrow|tonight|now|weekend|week|morning|afternoon|evening|night|moment|day|days|here|"
                         r"outside|celsius|fahrenheit|general)$")
+_NEWS = re.compile(r"\bnews\b|\bheadlines?\b|\bcurrent events\b|\bnews ?stor(y|ies)\b"
+                   r"|what'?s (happening|going on) (in|around) the world|\bin the news\b")
+_NEWS_ABOUT = re.compile(r"\b(?:news|headlines?|stories|stor(?:y|ies))\s+(?:about|on|regarding|for|from|in|of)\s+"
+                         r"(?:the\s+)?(.+?)\s*(?:\b(?:today|now|right now|this week|lately|recently)\b|[?!.]|$)")
+_NEWS_BEFORE = re.compile(r"(?:any|the|latest|recent|today'?s)?\s*([a-z][a-z0-9 .&'-]*?)\s+(?:news|headlines?)\b")
+_NOT_NEWS_WORDS = re.compile(r"^(?:(?:what'?s|what is|what are|show|tell|give|get|me|us|the|in|any|some|latest|recent|"
+                             r"today'?s|top|good|bad|new|current|most|important|big|biggest|world|global|"
+                             r"international|breaking|is|are|there|can|you|please|check|read)\s*)+$")
+_BLUETOOTH = re.compile(r"\bbluetooth\b|\bbtnxpuart\b|\b(game ?)?controllers?\b|\bgame ?pads?\b|\bjoysticks?\b|\bjoy-?pads?\b"
+                        r"|\bxbox\b|\bdual ?(shock|sense)\b")
+_PAIR = re.compile(r"\b(pair|pairing|connect|sync|add|set ?up|hook up|link)\b")
+_BT_ON = re.compile(r"\b(turn on|switch on|enable|start|bring up|activate|power on|load|on)\b")
 _COMPANY = re.compile(r"future electronics|\bfuture\b|\byour company\b|\bwt micro|\bwho (made|built|makes|created) "
                       r"(you|this|these)|\bdistributor\b|\bfae\b|\bline ?card\b"
                       r"|\b(quote|quotes|pricing|price|prices|buy|purchase|order|sales (rep|office|team|representative)"
@@ -254,6 +364,25 @@ def weather_place(text):
     return None if not place or _NOT_PLACE.match(place) else place
 
 
+def news_args(text):
+    """get_news arguments for a news question: {} (world news), {"topic": ...} or {"query": ...}."""
+    s = text.strip()
+    t = s.lower()
+    m = _NEWS_ABOUT.search(t)
+    words = m.group(1).strip(" ,.'-") if m else None
+    if not words:
+        b = _NEWS_BEFORE.search(t)        # "tech news", "Canadian headlines", "NXP news"
+        if b and not _NOT_NEWS_WORDS.match(b.group(1).strip()):
+            words = re.sub(r"^.*\b(?:latest|recent|any|the|some|me|today'?s|top)\s+", "", b.group(1)).strip()
+    if not words or _NOT_NEWS_WORDS.match(words) or words in ("world", "the world"):
+        return {}
+    topic = topic_of(words)
+    if topic:
+        return {"topic": topic}
+    i = t.find(words)                     # the words as typed ("NXP", not "nxp")
+    return {"query": s[i:i + len(words)] if i >= 0 else words}
+
+
 def route(text, reg):
     """(tool, args) for a clear request, or None to let the model decide."""
     t = text.lower()
@@ -262,6 +391,14 @@ def route(text, reg):
     if not demo and _WEATHER.search(t):
         place = weather_place(text)
         return "get_weather", ({"location": place} if place else {})
+    if not demo and _NEWS.search(t) and not re.search(r"\b(demos?|updates?|versions?)\b", t):
+        return "get_news", news_args(text)
+    if not demo and _BLUETOOTH.search(t) and not _UPDATE_CHECK.search(t):
+        if _PAIR.search(t):
+            return "pair_controller", {}
+        if _BT_ON.search(t) and not re.search(r"\b(is|are)\b", t.split(" ")[0]):
+            return "bluetooth_on", {}
+        return "bluetooth_status", {}
     if not demo and _COMPANY.search(t) and not _UPDATE_CHECK.search(t):
         return "about_future_electronics", {"question": text.strip()}
     if _UPDATE_INSTALL.search(t) and not _ASK_ABOUT.search(t.split(" ")[0]):
@@ -378,11 +515,12 @@ def text_tool_calls(text):
 
 # ---------------------------------------------------------------------------------- agent
 class Agent:
-    def __init__(self, registry, llm, llm_ready=lambda: True, weather=None, knowledge=None):
+    def __init__(self, registry, llm, llm_ready=lambda: True, weather=None, knowledge=None, bluetooth=None,
+                 news=None):
         self.reg = registry
         self.llm = llm
         self.llm_ready = llm_ready
-        self.tools = Tools(registry, weather, knowledge)
+        self.tools = Tools(registry, weather, knowledge, bluetooth, news)
         self.history = []           # [{"role": "user"|"assistant", "content": str}]
         self.last_facts = ""        # the last tool result, for follow-up questions
         self._stop = False
@@ -399,10 +537,11 @@ class Agent:
         return ("You are the Future Electronics demo assistant on an NXP i.MX95 FRDM board with an "
                 "NXP Ara240 NPU. You are Qwen2.5-7B-Instruct running on the Ara240 itself, with no cloud. "
                 "You help people find, update and run the Ara240 demos:\n" + demos + "\n"
-                "You can also give the weather (get_weather) and answer questions about Future Electronics "
+                "You can also give the weather (get_weather), the latest news headlines (get_news) and answer questions about Future Electronics "
                 "(about_future_electronics); for buying parts, prices, quotes, samples or contacts, call "
-                "about_future_electronics. "
-                "Use the tools for facts; never guess versions, states, demo names, the weather or facts "
+                "about_future_electronics. For wireless game controllers use bluetooth_status, bluetooth_on "
+                "and pair_controller. "
+                "Use the tools for facts; never guess versions, states, demo names, the weather, the news or facts "
                 "about Future Electronics. The screen shows "
                 "tool results as cards, so don't repeat lists or version numbers: reply in one to three "
                 "short, friendly sentences. Never write URLs no tool gave you, images or code." + facts)
@@ -469,7 +608,8 @@ class Agent:
     def _run_tool(self, name, args, emit, call_id=None):
         hints = {"check_updates": "Checking the update feed…", "install_updates": "Checking the update feed…",
                  "run_demo": "Starting the demo…", "stop_demo": "Stopping the demo…",
-                 "get_weather": "Checking the weather…"}
+                 "get_weather": "Checking the weather…", "get_news": "Getting the latest news…", "bluetooth_on": "Turning on Bluetooth…",
+                 "pair_controller": "Turning on Bluetooth…", "bluetooth_status": "Checking Bluetooth…"}
         emit("status", hints.get(name, "Looking that up…"))
         print(f"[agent] tool {name}({json.dumps(args)})", flush=True)
         r = self.tools.execute(name, args)
@@ -489,7 +629,7 @@ class Agent:
                 return r.lead
             msg = ("The AI model isn't ready yet (it may still be loading onto the Ara240). Meanwhile I can "
                    "tell you which demos are available, check for updates, start or stop a demo by name, "
-                   "or give you the weather.")
+                   "or give you the weather and the news.")
             emit("text", msg)
             return msg
 
@@ -542,7 +682,8 @@ class Agent:
             messages += [{"role": "assistant", "content": reply or "", "tool_calls": tc_msgs}] + tool_msgs
             if reply:
                 emit("text", "\n\n")
-            if all(r.name in ("run_demo", "stop_demo", "install_updates") for r in results[-len(new):]):
+            if all(r.name in ("run_demo", "stop_demo", "install_updates", "bluetooth_on", "pair_controller")
+                   for r in results[-len(new):]):
                 # an action: one short reply about it, no more tools
                 emit("status", "Thinking on the Ara240…")
                 messages[0] = {"role": "system", "content": self.comment_prompt()}

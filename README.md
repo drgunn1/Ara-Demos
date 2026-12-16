@@ -161,8 +161,13 @@ display with an AI agent, **Qwen2.5-7B-Instruct running on the Ara240** through 
   *"What does the BACnet demo do?"*
 - *"What's the weather?"*, *"Will it snow tomorrow in Toronto?"*: current weather and a 4-day forecast
   from Open-Meteo (needs internet; no API key)
+- *"What's in the news?"*, *"Tech news"*, *"Any news about NXP?"*: the latest headlines from BBC News,
+  or a Google News search (needs internet; no API key)
 - *"Who founded Future Electronics?"*, *"How do I get a quote?"*: answered from the Future Electronics
   information on the board (`/usr/share/ara-demos/knowledge/future-electronics.md`; edit it to add more)
+- *"Turn on Bluetooth"*, *"Pair my Xbox controller"*, *"Is my controller connected?"*: brings up the
+  board's Bluetooth (loads the `btnxpuart` driver) and helps pair a wireless game controller. Before
+  starting a game (meta-future-fun) the agent asks whether to bring up Bluetooth for a controller
 
 ```mermaid
 flowchart LR
