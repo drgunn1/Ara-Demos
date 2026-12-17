@@ -171,6 +171,20 @@ display with an AI agent, **Qwen2.5-7B-Instruct running on the Ara240** through 
   board's Bluetooth (loads the `btnxpuart` driver) and helps pair a wireless game controller. Before
   starting a game (meta-future-fun) the agent asks whether to bring up Bluetooth for a controller
 
+If the AI model isn't on the board yet, the agent says so and offers **Download the model**. That one
+button does all the setup: it grows the root partition if the model (10.5 GB) doesn't fit, downloads
+the model with a progress bar (size, speed and time left), then installs and enables the eIQ AAF
+Connector if it isn't set up yet. The model then loads onto the Ara240. The setup runs in its own
+systemd unit, so it carries on if the window is closed. Its log is
+`/var/log/future-demo-agent-model-setup.log`.
+
+The agent also checks the update feed by itself, a minute and a half after it starts and then every
+6 hours. When it finds updates or new demos, it says so in the chat and shows the **Install now** /
+**Not now** card; nothing is installed without a tap. With no network it doesn't check and says
+nothing, and a feed that can't be reached is tried again later without a message. It offers the
+same versions once a day at most, also across restarts. To change this, set `AGENT_UPDATE_HOURS`, or
+`AGENT_AUTO_UPDATE=0` to turn it off, in `/etc/default/future-demo-agent`.
+
 ```mermaid
 flowchart LR
     UI["Qt window<br/>chat + demo panel"] <--> AG["Agent<br/>router + tools"]
@@ -208,6 +222,63 @@ systemctl disable --now future-demo-agent # stop it, and don't start it at boot
 - Optional cameras for Future Beets: any USB UVC webcam, or a MIPI **OS08A20** (boot with
   `imx95-19x19-frdm-pro-os08a20-isp.dtb`)
 
+### Bringing a board up to date after flashing the demo image
+
+The demo image (built December 8) has Future Beets and the network monitoring demo, but not the
+newer demos, and its root partition is only about 8.6 GB. These steps get a freshly flashed board to
+the latest versions of everything. Do them once, as `root` (on the board's console or over SSH), with
+the board on a network that can reach the internet. Use an SD card of **32 GB or more**: everything,
+including the 10.5 GB AI model, takes about 21 GB.
+
+1. **Update what's on the image.** This brings in the newer update tool, Future Beets and the network
+   monitoring demo (about 20 s):
+
+   ```sh
+   ara-demos-update install -y
+   ```
+
+2. **Grow the root partition, and download the AI model.** `bacnet-demo-setup` (from the network
+   monitoring demo updated in step 1) grows the root partition to fill the SD card, with no reboot
+   and nothing erased. It then downloads Qwen2.5-7B-Instruct for the Ara240 (10.5 GB, shared by the
+   Demo Agent, Snow Finder and the network monitor) and sets up the network monitor's Python packages.
+   Allow 5 to 15 minutes, depending on your connection:
+
+   ```sh
+   bacnet-demo-setup
+   ```
+
+   It ends with `Done.` and a note that the eIQ AAF Connector isn't set up yet (step 4 does that).
+
+3. **Install the demos that aren't on the image.** Run the update again. The new update tool now
+   also offers demos the board doesn't have: the Ara240 Demo Agent, Future Depth and Snow Finder. The
+   games come with the Demo Agent: SuperTuxKart and Doom, from `future-fun`. Allow about 2 minutes:
+
+   ```sh
+   ara-demos-update install -y
+   ```
+
+4. **Set up the eIQ AAF Connector**, which runs the AI model on the Ara240, and start it at every
+   boot (about 1 minute):
+
+   ```sh
+   /usr/share/eiq/aaf-connector/install.sh
+   systemctl enable --now eiq-aaf-connector
+   ```
+
+5. **Reboot.** The Demo Agent starts on the display. It loads the AI model onto the Ara240 in about
+   100 s, then answers questions.
+
+   ```sh
+   reboot
+   ```
+
+To check that it worked, run `ara-demos-update check`, which should print `The demos are up to
+date.` Then check that the model is loaded: run
+`curl -s http://127.0.0.1:8000/v1/models/Qwen2.5-7B-Instruct`, which shows `"ready":true` once it
+has loaded. After this the Demo Agent checks for updates by itself and asks before installing them.
+You can also ask it *"Are the demos up to date?"* at any time, or run `ara-demos-update install`
+from a shell. The board doesn't need internet to run the demos, only to update them.
+
 ### Build
 
 ```sh
@@ -230,7 +301,8 @@ Then build your image as usual, or build a single package with `bitbake future-b
 The layer needs these layers from the i.MX BSP: **meta-qt6**, **meta-imx/meta-imx-ml**,
 **meta-freescale-ml**, **meta-imx/meta-imx-bsp** and **meta-freescale**.
 
-All services are installed but not enabled, so nothing starts at boot unless you enable it.
+The Ara240 Demo Agent starts at boot. The other demos' services are installed but not enabled, so
+they start only when you run them (from the Demo Agent, or with `systemctl start`).
 
 ---
 

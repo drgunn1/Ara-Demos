@@ -2,6 +2,7 @@
 
 Left: the conversation with the agent (typed questions or the quick-question buttons).
 Right: the demos on this board with Run / Stop buttons and their state, and Check for updates.
+Updates: the update feed is checked now and then by itself (autoupdate.py); updates found are offered.
 Header: the model's state on the Ara240 (loading / ready / offline) and its speed.
 Loading screen: over the whole window, with a progress bar, while a demo loads (and while the
 AI model loads onto the Ara240 when the agent starts).
@@ -21,9 +22,11 @@ from PySide6.QtWidgets import (
     QScroller, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+import autoupdate
 from agent import needs_controller
 from bluetooth import PAIRING_HELP
-from llm_client import LLM_DIR, MODEL_REPO, LoadWatchdog
+from llm_client import LLM_DIR, LoadWatchdog
+from model_setup import STATUS as SETUP_STATUS, describe as describe_setup, read_status as read_setup
 from stocks import Stocks
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,6 +59,7 @@ QPushButton:pressed {{ background: #20262a; }}
 QPushButton:disabled {{ background: #22282b; color: #5f696e; border-color: #2f363a; }}
 QPushButton#primary {{ background: {GREEN}; border-color: {GREEN}; color: white; }}
 QPushButton#primary:hover {{ border-color: white; }}
+QPushButton#primary:disabled {{ background: #22282b; color: #5f696e; border-color: #2f363a; }}
 QPushButton#danger {{ background: #5a1f1c; border-color: #7a2a25; }}
 QPushButton#chip {{ background: transparent; border: 2px solid {DARK_GREEN}; border-radius: 18px;
                     font-size: 17px; padding: 6px 14px; color: #d8f5e8; }}
@@ -85,6 +89,7 @@ LLM_PILLS = {
     "down": ("● AI model offline (connector not answering)", "#7a2a25", "white"),
     "missing": ("● Model not downloaded", "#7a2a25", "white"),
     "downloading": ("◌ Downloading Qwen2.5-7B (10.5 GB)…", "#f5b301", "#15181a"),
+    "setup": ("◌ Setting up the AI model…", "#f5b301", "#15181a"),
 }
 
 
@@ -119,6 +124,7 @@ class Bridge(QObject):
     llm = Signal(str, object)                # model state, tokens/s
     install = Signal(object, object)         # install card, status dict
     load = Signal(int, str, str)             # loading screen: job number, state, message
+    updates = Signal(object, object)         # automatic update check: its result, what to offer
 
 
 # ------------------------------------------------------------------------------------ chat
@@ -671,6 +677,9 @@ class AgentWindow(QWidget):
         self.llm_since = time.monotonic()
         self.told_down = False
         self.told_missing = False
+        self.setup_card = None       # the model download / setup progress card
+        self.download_btn = None     # "Download the model", disabled once pressed
+        self.setup_started = 0.0     # monotonic time the Download button was pressed
         self.states_running = False
         self.last_states = []
         self.bridge = Bridge()
@@ -679,6 +688,12 @@ class AgentWindow(QWidget):
         self.bridge.llm.connect(self._on_llm)
         self.bridge.install.connect(self._on_install)
         self.bridge.load.connect(self._on_load)
+        self.bridge.updates.connect(self._on_auto_update)
+        # the update feed is checked by itself now and then; updates found are offered in the chat
+        self.auto = autoupdate.AutoUpdate(lambda: self.agent.tools.execute("check_updates", {}).card) \
+            if autoupdate.enabled() else None
+        self.auto_running = False
+        self.auto_offer = None       # updates found while the user was busy, offered when idle
         self.boot_done = False       # the start-up loading screen (AI model) was shown or isn't needed
         self.active_flow = None      # the game-controller card that may still start a game
         agent.llm_ready = lambda: self.llm_state == "ready"
@@ -704,6 +719,10 @@ class AgentWindow(QWidget):
         self.poll.timeout.connect(self.refresh_states)
         self.poll.start(4000)
         self.refresh_states()
+        if self.auto:
+            self.auto_timer = QTimer(self)
+            self.auto_timer.timeout.connect(self._auto_update_tick)
+            self.auto_timer.start(30000)
         if windowed:
             self.resize(1600, 900)
             self.show()
@@ -1066,7 +1085,7 @@ class AgentWindow(QWidget):
         if self.boot_done:
             return
         ld = self.loading
-        if state in ("ready", "missing", "downloading"):
+        if state in ("ready", "missing", "downloading", "setup"):
             self.boot_done = True
             if ld.kind == "model":
                 if state == "ready":
@@ -1137,9 +1156,7 @@ class AgentWindow(QWidget):
                                    "small"))
             if c.get("not_installed"):
                 v.addWidget(_label("In the feed but not installed: " + ", ".join(c["not_installed"]), "small"))
-            self.update_label.setText(time.strftime("Last checked %H:%M") + (
-                f": {len(c['updates'])} update(s) available" if c.get("updates") else
-                (": couldn't reach the feed" if c.get("error") else ": up to date")))
+            self._set_update_label(c)
         elif kind == "install_confirm":
             self._confirm_install(c, card)
         elif kind == "action":
@@ -1297,8 +1314,13 @@ class AgentWindow(QWidget):
         v = card.v
         ups = c["updates"]
         v.addWidget(_label("Install these updates?", "cardtitle"))
+        twice = {u["demo"] for u in ups if sum(w["demo"] == u["demo"] for w in ups) > 1}
         for u in ups:
-            v.addWidget(_label(f"{u['demo']}: {u['installed']} → {u['candidate']}"))
+            name = f"{u['demo']} ({u['package']})" if u["demo"] in twice else u["demo"]
+            v.addWidget(_label(f"{name}: new, {u['candidate']}" if u.get("new") else
+                               f"{name}: {u['installed']} → {u['candidate']}"))
+        if c.get("news"):
+            v.addWidget(_label("What's new: " + c["news"].strip().split("\n\n")[0][:400], "small"))
         v.addWidget(_label("Running demos are restarted after the update. If this assistant itself is "
                            "updated, it restarts too.", "small"))
         row = QHBoxLayout()
@@ -1341,6 +1363,64 @@ class AgentWindow(QWidget):
         card.progress.setText(text or "Installing…")
         self._scroll_down()
 
+    def _set_update_label(self, c):
+        self.update_label.setText(time.strftime("Last checked %H:%M") + (
+            f": {len(c['updates'])} update(s) available" if c.get("updates") else
+            (": couldn't reach the feed" if c.get("error") else ": up to date")))
+
+    # -- automatic update check -----------------------------------------------------------
+    def _idle(self):
+        """Nobody is in the middle of something an offer would interrupt."""
+        return not (self.busy or self.loading.isVisible())
+
+    def _installing(self):
+        try:
+            return (self.reg.install_status() or {}).get("state") == "running"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _auto_update_tick(self):
+        if self.auto_offer and self._idle():
+            res, self.auto_offer = self.auto_offer, None
+            self._offer_updates(res)
+        if self.auto_running or not self.auto.due():
+            return
+        if not self._idle() or self._installing():
+            return   # not now: the next tick tries again
+        self.auto_running = True
+
+        def work():
+            res = None
+            try:
+                res = self.auto.run()
+            except Exception as e:  # noqa: BLE001
+                print(f"[gui] automatic update check failed: {e}", flush=True)
+                self.auto.later(autoupdate.ERROR_RETRY)
+            self.bridge.updates.emit(self.auto.last, res)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_auto_update(self, last, res):
+        self.auto_running = False
+        if last and not last.get("error"):
+            self._set_update_label(last)
+            print(f"[gui] automatic update check: {len(last.get('updates', []))} update(s)", flush=True)
+        if res:
+            if self._idle() and not self._installing():
+                self._offer_updates(res)
+            else:
+                self.auto_offer = res
+
+    def _offer_updates(self, res):
+        ups = res["updates"]
+        names = sorted({u["demo"] for u in ups})
+        what = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+        one = len(ups) == 1
+        t = self.say(f"🔔 I checked for updates: {'there is one' if one else f'there are {len(ups)}'} "
+                     f"for **{what}**. Would you like to install {'it' if one else 'them'} now?")
+        t.add_card(self._confirm_install({"updates": ups, "news": res.get("news")}, Card()))
+        self.auto.offered(ups)
+        self._scroll_down()
+
     # -- background state -----------------------------------------------------------------
     def refresh_states(self):
         if self.states_running:
@@ -1378,10 +1458,9 @@ class AgentWindow(QWidget):
         asked = 0.0
         watchdog = LoadWatchdog()
         while True:
+            setting_up = self._setup_active()
             if not self.conn.model_downloaded():
-                fetching = subprocess.run(["systemctl", "is-active", "--quiet", FETCH_UNIT]).returncode == 0 \
-                    if os.path.isdir("/run/systemd/system") else False
-                state = "downloading" if fetching else "missing"
+                state = "downloading" if setting_up else "missing"
             elif self.busy and self.llm_state == "ready":
                 state = "ready"     # we are using it right now; a status request would only wait
             else:
@@ -1391,6 +1470,8 @@ class AgentWindow(QWidget):
                 if state == "absent" and time.monotonic() - asked > 30:
                     asked = time.monotonic()
                     self.conn.request_load()
+                if setting_up and state in ("down", "absent"):
+                    state = "setup"     # the model is downloaded; the connector is being set up
                 if watchdog.check(state):
                     # the load failed inside the connector (the clock was set during it): start over
                     print("[gui] the model load is stuck in the eIQ AAF Connector; restarting it", flush=True)
@@ -1415,14 +1496,19 @@ class AgentWindow(QWidget):
         self.pill.setText(text)
         self.pill.setStyleSheet(f"background:{bg}; color:{fg};")
         self.rate.setText(f"{rate:.1f} tok/s" if rate and state == "ready" else "")
-        if state == "missing" and not self.told_missing:
+        if state in ("downloading", "setup") and self.setup_card is None:
+            self._show_setup_card()          # a setup started before this window (or from a shell)
+        if state == "missing" and not self.told_missing and self.setup_card is None:
             self.told_missing = True
             t = self.say(f"The AI model isn't on this board yet ({LLM_DIR}). I can still list, update "
-                         "and run the demos. Download the model (about 10.5 GB, needs internet) to chat with me.")
+                         "and run the demos. Download the model (about 10.5 GB, needs internet) to chat with me. "
+                         "I'll make room for it on the SD card if needed, and set up the eIQ AAF Connector "
+                         "that runs it on the Ara240.")
             card = Card()
             row = QHBoxLayout()
             row.addStretch(1)
-            row.addWidget(_button("Download the model", lambda _=False: self._fetch_model(), "primary"))
+            self.download_btn = _button("Download the model", lambda _=False: self._fetch_model(), "primary")
+            row.addWidget(self.download_btn)
             card.v.addLayout(row)
             t.add_card(card)
         if state == "down" and not self.told_down and time.monotonic() - self.llm_since > 90:
@@ -1431,13 +1517,87 @@ class AgentWindow(QWidget):
                      "If it isn't installed yet, run `/usr/share/eiq/aaf-connector/install.sh` once; otherwise "
                      "check `systemctl status eiq-aaf-connector`. The buttons still work in the meantime.")
 
-    def _fetch_model(self):
-        r = subprocess.run(["systemd-run", f"--unit={FETCH_UNIT}", "--collect", "--quiet",
-                            "--description=Download Qwen2.5-7B for the Ara240 (demo agent)",
-                            "ara2-fetch-models", "--repo-id", MODEL_REPO], capture_output=True, text=True)
-        self.say("Downloading the model. This takes a while; I'll tell you when it is loaded."
-                 if r.returncode == 0 else f"Couldn't start the download: {r.stderr.strip()}")
+    @staticmethod
+    def _setup_active():
+        """The model setup (model_setup.py, in its own systemd unit) is running."""
+        if not os.path.isdir("/run/systemd/system"):
+            return False
+        return subprocess.run(["systemctl", "is-active", "--quiet", FETCH_UNIT]).returncode == 0
 
+    def _fetch_model(self):
+        """The Download button: room for the model, the download and the connector, in a systemd
+        unit of its own (it carries on if this window closes), followed by a progress card."""
+        if not self._setup_active():
+            try:
+                os.remove(SETUP_STATUS)          # not the last attempt's result
+            except OSError:
+                pass
+            subprocess.run(["systemctl", "reset-failed", f"{FETCH_UNIT}.service"], capture_output=True)
+            r = subprocess.run(["systemd-run", f"--unit={FETCH_UNIT}", "--collect", "--quiet",
+                                "--description=Download Qwen2.5-7B for the Ara240 (demo agent)",
+                                f"--working-directory={HERE}", "python3", os.path.join(HERE, "model_setup.py")],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                self.say(f"Couldn't start the download: {r.stderr.strip()}")
+                return
+        self.setup_started = time.monotonic()
+        if self.download_btn is not None:
+            self.download_btn.setEnabled(False)     # the card below has "Try again" if it fails
+        self._show_setup_card()
+
+    def _show_setup_card(self):
+        card = self.setup_card
+        if card is None:
+            card = self.setup_card = Card()
+            v = card.v
+            v.addWidget(_label("📥 Getting the AI model ready", "cardtitle"))
+            card.step = _label("Starting…")
+            v.addWidget(card.step)
+            card.bar = QProgressBar()
+            card.bar.setTextVisible(True)
+            card.bar.setStyleSheet("QProgressBar { background: #1a1f22; }")   # the card is #2b3236
+            v.addWidget(card.bar)
+            card.detail = _label("", "small")
+            v.addWidget(card.detail)
+            row = QHBoxLayout()
+            row.addStretch(1)
+            card.retry = _button("Try again", lambda _=False: self._fetch_model(), "primary")
+            row.addWidget(card.retry)
+            v.addLayout(row)
+            self.say("").add_card(card)
+            self.setup_timer = QTimer(self)
+            self.setup_timer.timeout.connect(self._poll_setup)
+        card.retry.hide()
+        card.bar.show()
+        card.bar.setRange(0, 0)                  # busy until the first status
+        self.setup_timer.start(1000)
+        self._poll_setup()
+        self._scroll_down()
+
+    def _poll_setup(self):
+        card = self.setup_card
+        st = read_setup()
+        stage = (st or {}).get("stage")
+        if stage not in ("done", "failed") and not self._setup_active() \
+                and time.monotonic() - self.setup_started > 5:
+            st = dict(st or {}, stage="failed", message="The setup stopped before it finished.")
+            stage = "failed"
+        step, frac, detail = describe_setup(st, time.time())
+        card.step.setText(step)
+        card.detail.setText(detail)
+        card.detail.setVisible(bool(detail))
+        if stage == "failed":
+            card.bar.hide()
+        elif frac is None:
+            card.bar.setRange(0, 0)
+        else:
+            card.bar.setRange(0, 1000)
+            card.bar.setValue(int(frac * 1000))
+            card.bar.setFormat(f"{frac * 100:.0f} %")
+        if stage in ("done", "failed"):
+            self.setup_timer.stop()
+            card.retry.setVisible(stage == "failed")
+            print(f"[gui] model setup: {stage}: {st.get('message', '')}", flush=True)
 
 def run(agent, registry, connector, windowed=False, screenshot=None, shot_after=8.0):
     if os.environ.get("AGENT_VIRTUAL_KEYBOARD", "0") != "1":

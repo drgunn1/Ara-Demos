@@ -13,3 +13,8 @@
 # metric (°C, km/h) or imperial (°F, mph) units
 #AGENT_WEATHER_LOCATION=Montreal
 #AGENT_WEATHER_UNITS=metric
+# Automatic update check: the agent looks at the update feed a minute and a half after it
+# starts and then every AGENT_UPDATE_HOURS hours, and asks before installing anything it finds
+# (only when there is a network; the same versions are offered once a day at most). 0: off
+#AGENT_AUTO_UPDATE=1
+#AGENT_UPDATE_HOURS=6
