@@ -363,9 +363,10 @@ systemctl disable --now future-demo-agent   # stop it and don't start it at boot
 To install it without starting it at boot, add `SYSTEMD_AUTO_ENABLE:future-demo-agent = "disable"` to
 `conf/local.conf`.
 
-Tests (on a PC, no board needed: a fake connector, systemd and update feed):
-`cd recipes-demos/future-demo-agent/tests && python3 -m unittest -v test_agent`. With PySide6
-installed, `python3 gui_preview.py` shows the window with a fake board and model.
+Tests (on a PC, no board needed: a fake connector, systemd and update feed) are outside the layer,
+in the repository's `tests/future-demo-agent`, since the build doesn't use them:
+`cd tests/future-demo-agent && python3 -m unittest discover`. With PySide6 installed,
+`python3 gui_preview.py` shows the window with a fake board and model.
 
 ## Snow Finder
 
@@ -441,8 +442,9 @@ A resort is matched to a source by distance and name; `"liftradar": "fr/avoriaz"
 as an estimate. Today LiftRadar covers 56 of the 155 resorts; with status.live, 123.
 
 Tests run on a PC with a fake connector and a fake Open-Meteo:
-`python3 -m unittest discover -s recipes-demos/future-snow-finder/tests`, and
-`QT_QPA_PLATFORM=offscreen python3 tests/gui_preview.py out.png` (needs PySide6) saves the window.
+`python3 -m unittest discover -s tests/future-snow-finder` from the repository's top folder, and
+`QT_QPA_PLATFORM=offscreen python3 tests/future-snow-finder/gui_preview.py out.png` (needs PySide6)
+saves the window.
 
 ## Updates
 

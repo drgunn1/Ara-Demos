@@ -332,7 +332,6 @@ meta-ara-demos/
     │       └── bacnet-demo-setup  # one-time model + Python environment setup
     └── future-demo-agent/         # 🤖 AI front end for the demos
         ├── future-demo-agent_1.0.bb
-        ├── tests/                 # off-board tests: fake connector, systemd and feed
         └── files/
             ├── app/               # Qt window, agent, connector client, demo registry
             └── demos.d/           # one JSON manifest per demo

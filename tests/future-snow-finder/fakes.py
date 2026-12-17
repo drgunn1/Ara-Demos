@@ -9,7 +9,8 @@ import threading
 import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP = os.path.join(os.path.dirname(HERE), "files", "app")
+RECIPE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "meta-ara-demos", "recipes-demos", "future-snow-finder")
+APP = os.path.join(RECIPE, "files", "app")
 sys.path.insert(0, APP)
 
 # 2026-12-15 14:30 UTC

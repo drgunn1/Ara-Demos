@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 import autoupdate
+from ara_metrics import AraMetrics
 from agent import needs_controller
 from bluetooth import PAIRING_HELP
 from llm_client import LLM_DIR, LOAD_TIMES, LoadWatchdog, model_storage
@@ -770,6 +771,13 @@ class AgentWindow(QWidget):
         lay.addWidget(self.pill, 0, Qt.AlignVCenter)
         self.rate = _label("", "small", wrap=False)
         lay.addWidget(self.rate, 0, Qt.AlignVCenter)
+        self.npu = _label("", "small", wrap=False)   # Ara240 utilization and temperature
+        self.npu.setToolTip("Ara240 NPU utilization and temperature (from ara2-metrics)")
+        lay.addWidget(self.npu, 0, Qt.AlignVCenter)
+        self.metrics, self.metrics_started = AraMetrics(), False
+        self.npu_timer = QTimer(self)
+        self.npu_timer.timeout.connect(self._show_npu)
+        self.npu_timer.start(1000)
         lay.addWidget(_button("✕", self.close, "close"), 0, Qt.AlignTop)
         self._on_llm("down", None)
         return h
@@ -1530,6 +1538,16 @@ class AgentWindow(QWidget):
             self.say("The eIQ AAF Connector, which runs the AI model on the Ara240, isn't answering. "
                      "If it isn't installed yet, run `/usr/share/eiq/aaf-connector/install.sh` once; otherwise "
                      "check `systemctl status eiq-aaf-connector`. The buttons still work in the meantime.")
+
+    def _show_npu(self):
+        """Once a second: the Ara240's utilization and temperature in the header. The metrics tool
+        starts once the model isn't loading (it talks to the Ara240 too)."""
+        if not self.metrics_started and self.llm_state in ("ready", "missing", "absent"):
+            self.metrics_started = True
+            self.metrics.start()
+            QApplication.instance().aboutToQuit.connect(self.metrics.stop)
+        v = self.metrics.latest()
+        self.npu.setText(f"Ara240 {v[0] or 0}% · {v[1]:.0f} °C" if v else "")
 
     def _warm_up(self):
         """Each time the model becomes ready (the connector started or restarted, which empties its
