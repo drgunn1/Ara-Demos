@@ -1,4 +1,5 @@
 """Tests of LoadWatchdog: a model load left stuck in the connector by a clock step."""
+import os
 import unittest
 
 import fakes  # noqa: F401  (puts files/app on sys.path)
@@ -46,9 +47,10 @@ class TestLoadWatchdog(unittest.TestCase):
         self.assertEqual(self.run_for(120, step_at=10, step=0.5), [])
 
     def test_stuck_without_step(self):
-        fired = self.run_for(300)
+        self.assertEqual(self.run_for(600), [])        # a slow SD card: still loading, left alone
+        fired = self.run_for(400)
         self.assertEqual(len(fired), 1)
-        self.assertTrue(238 <= fired[0] <= 242, fired)
+        self.assertTrue(898 <= 600 + fired[0] <= 902, fired)
 
     def test_step_while_ready_does_not_count(self):
         self.run_for(20, "ready", step_at=10, step=86400)
@@ -56,6 +58,24 @@ class TestLoadWatchdog(unittest.TestCase):
 
     def test_restarts_are_limited(self):
         self.assertEqual(len(self.run_for(2000)), LoadWatchdog.MAX_RESTARTS)
+
+
+class TestModelStorage(unittest.TestCase):
+    def test_storage(self):
+        import tempfile
+        from llm_client import model_storage
+        with tempfile.TemporaryDirectory() as t:
+            st = os.stat(t)
+            link = os.path.join(t, "sys", "dev", "block", f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}")
+            os.makedirs(os.path.dirname(link))
+            for name, want in (("nvme0n1p1", "nvme"), ("mmcblk1p2", "sd"), ("sda1", "sd")):
+                target = os.path.join(t, "devices", name)
+                os.makedirs(target, exist_ok=True)
+                if os.path.lexists(link):
+                    os.remove(link)
+                os.symlink(target, link)
+                self.assertEqual(model_storage(t, os.path.join(t, "sys")), want)
+            self.assertEqual(model_storage(os.path.join(t, "missing")), "sd")
 
 
 if __name__ == "__main__":

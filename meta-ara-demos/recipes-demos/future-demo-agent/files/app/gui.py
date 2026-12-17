@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 import autoupdate
 from agent import needs_controller
 from bluetooth import PAIRING_HELP
-from llm_client import LLM_DIR, LoadWatchdog
+from llm_client import LLM_DIR, LOAD_TIMES, LoadWatchdog, model_storage
 from model_setup import STATUS as SETUP_STATUS, describe as describe_setup, read_status as read_setup
 from stocks import Stocks
 
@@ -1098,15 +1098,18 @@ class AgentWindow(QWidget):
         if ld.kind is None:
             ld.open_model(step)
             ld.on_background = self._boot_skipped
-            ld.expected = 90.0 if state == "down" else 55.0
+            # the progress bar follows the usual times for where the model is stored (SD or SSD)
+            ld.wait_s, ld.load_s = LOAD_TIMES[model_storage()]
+            ld.expected = ld.wait_s + ld.load_s if state == "down" else ld.load_s
             ld.phase = state
         elif ld.kind == "model":
             if state != "down" and getattr(ld, "phase", None) == "down":
-                ld.phase = state      # the connector is up: the model load itself takes about 50 s
-                ld.expected = time.monotonic() - ld.t0 + 55.0
+                ld.phase = state      # the connector is up: now the model load itself
+                ld.expected = time.monotonic() - ld.t0 + ld.load_s
                 print("[gui] loading screen (model): the connector is up, loading the model", flush=True)
             ld.set_step(step)
-            if state == "down" and time.monotonic() - self.llm_since > 120:
+            # the connector itself takes over a minute to start from some SD cards
+            if state == "down" and time.monotonic() - self.llm_since > 240:
                 self.boot_done = True
                 ld.fail("The eIQ AAF Connector isn't answering. The demo buttons work without it.")
 
@@ -1559,10 +1562,21 @@ class AgentWindow(QWidget):
             v.addWidget(card.bar)
             card.detail = _label("", "small")
             v.addWidget(card.detail)
+            card.reboot_text = _label("Reboot the board to complete the setup: everything then starts the "
+                                      "way it will at every boot. Running demos stop while it restarts, and "
+                                      "the AI model takes a few minutes to load again.")
+            card.reboot_text.hide()
+            v.addWidget(card.reboot_text)
             row = QHBoxLayout()
             row.addStretch(1)
             card.retry = _button("Try again", lambda _=False: self._fetch_model(), "primary")
             row.addWidget(card.retry)
+            card.later = _button("Later", lambda _=False: self._reboot_later())
+            card.reboot = _button("Reboot now", lambda _=False: self._reboot(), "primary")
+            card.later.hide()
+            card.reboot.hide()
+            row.addWidget(card.later)
+            row.addWidget(card.reboot)
             v.addLayout(row)
             self.say("").add_card(card)
             self.setup_timer = QTimer(self)
@@ -1597,7 +1611,36 @@ class AgentWindow(QWidget):
         if stage in ("done", "failed"):
             self.setup_timer.stop()
             card.retry.setVisible(stage == "failed")
+            for w in (card.reboot_text, card.later, card.reboot):
+                w.setVisible(stage == "done")
+            if stage == "done":
+                card.step.setText("✓ The AI model is downloaded and the eIQ AAF Connector is set up.")
             print(f"[gui] model setup: {stage}: {st.get('message', '')}", flush=True)
+            self._scroll_down()
+
+    def _reboot_later(self):
+        card = self.setup_card
+        card.later.setEnabled(False)
+        card.reboot.setEnabled(False)
+        card.reboot_text.setText("OK. The model is loading onto the Ara240 now, so the agent works in the "
+                                 "meantime. Reboot the board when it suits you to complete the setup.")
+
+    def _reboot(self):
+        card = self.setup_card
+        card.later.setEnabled(False)
+        card.reboot.setEnabled(False)
+        card.reboot_text.setText("Rebooting… The agent comes back by itself once the board has restarted.")
+        print("[gui] rebooting the board to complete the model setup", flush=True)
+        # after a short pause, so the message is on the screen first
+        QTimer.singleShot(1500, self._do_reboot)
+
+    def _do_reboot(self):
+        r = subprocess.run(["systemctl", "reboot"], capture_output=True, text=True)
+        if r.returncode != 0:
+            card = self.setup_card
+            card.reboot_text.setText(f"Couldn't reboot: {(r.stderr or r.stdout).strip()[:300]}. "
+                                     "Restart the board with its power switch, or run reboot in a shell.")
+            card.reboot.setEnabled(True)
 
 def run(agent, registry, connector, windowed=False, screenshot=None, shot_after=8.0):
     if os.environ.get("AGENT_VIRTUAL_KEYBOARD", "0") != "1":

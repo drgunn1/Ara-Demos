@@ -174,9 +174,10 @@ display with an AI agent, **Qwen2.5-7B-Instruct running on the Ara240** through 
 If the AI model isn't on the board yet, the agent says so and offers **Download the model**. That one
 button does all the setup: it grows the root partition if the model (10.5 GB) doesn't fit, downloads
 the model with a progress bar (size, speed and time left), then installs and enables the eIQ AAF
-Connector if it isn't set up yet. The model then loads onto the Ara240. The setup runs in its own
-systemd unit, so it carries on if the window is closed. Its log is
-`/var/log/future-demo-agent-model-setup.log`.
+Connector if it isn't set up yet. The model then loads onto the Ara240, and the card asks you to
+reboot the board to complete the setup, with a **Reboot now** button (or **Later**: the agent works
+in the meantime). The setup runs in its own systemd unit, so it carries on if the window is closed.
+Its log is `/var/log/future-demo-agent-model-setup.log`.
 
 The agent also checks the update feed by itself, a minute and a half after it starts and then every
 6 hours. When it finds updates or new demos, it says so in the chat and shows the **Install now** /

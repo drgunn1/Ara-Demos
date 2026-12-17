@@ -26,6 +26,23 @@ MAX_PROMPT_TOKENS = int(os.environ.get("LLM_MAX_PROMPT", "2047"))
 
 CONNECTOR_UNIT = "eiq-aaf-connector.service"
 
+# About how long the model takes to be ready after boot, for the loading screen's progress bar:
+# (s from the agent's start until the connector answers, s for the model load itself).  Most
+# boards run from an SD card: measured on a UHS-I (SDR104) card, the connector answered 40 to
+# 74 s after the agent started and loaded the 10.5 GB model in 164 to 168 s; slower cards take
+# longer.  From an NVMe SSD: 35 s and 55 s.
+LOAD_TIMES = {"sd": (60.0, 170.0), "nvme": (35.0, 55.0)}
+
+
+def model_storage(path=LLM_DIR, sys_root="/sys"):
+    """"nvme" when the model is on an NVMe SSD, else "sd" (SD card, eMMC, or unknown)."""
+    try:
+        st = os.stat(path)
+        dev = os.path.realpath(f"{sys_root}/dev/block/{os.major(st.st_dev)}:{os.minor(st.st_dev)}")
+    except OSError:
+        return "sd"
+    return "nvme" if os.path.basename(dev).startswith("nvme") else "sd"
+
 
 class LLMError(Exception):
     pass
@@ -40,10 +57,12 @@ class LoadWatchdog:
     DV_MODEL_LOAD_FAILURE and the connector says "loading" from then on without trying again.
     check() is called with each model state: True means restart the connector and load again,
     either JUMP_GRACE s after a clock step during a load that hasn't finished, or STUCK_S s into
-    any load (one normally takes about 50 s). At most MAX_RESTARTS times."""
+    any load (one takes about 1 min from an SSD, about 3 min from a good SD card and several
+    minutes from a slow one: a restart starts the load again, so STUCK_S is well beyond that).
+    At most MAX_RESTARTS times."""
     JUMP_S = 30.0         # a wall-clock change this big, against the monotonic clock, is a step
     JUMP_GRACE = 60.0
-    STUCK_S = 240.0
+    STUCK_S = 900.0
     MAX_RESTARTS = 2
 
     def __init__(self, wall=time.time, mono=time.monotonic):

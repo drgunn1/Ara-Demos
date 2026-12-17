@@ -10,7 +10,7 @@ for the games. The demos it knows are JSON manifests in /usr/share/ara-demos/dem
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r8"
+PR = "r9"
 
 LICENSE = "Proprietary"
 LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=6f0ed1882082f8ef55c7b8e937abe98e"
