@@ -500,6 +500,13 @@ message goes into the feed's `NEWS`, which boards show as "What's new".
   `scripts/feed-base-packages.txt`. After changing what the boards' image contains, refresh it
   from a freshly flashed board:
   `ssh root@<board> "dpkg-query -W -f '\${Package}\n'" > scripts/feed-base-packages.txt`
+* **Patched packages of other layers.** `FIXED` in the script lists packages that this layer
+  patches with a bbappend, which the image already has: today `qtbase`, for the Qt Wayland cursor
+  fixes in `dynamic-layers/qt6-layer` (the Demo Agent froze, or the mouse pointer was invisible
+  over it after boot). They are built and published too, and `future-demo-agent` depends on the
+  fixed version, so a board flashed with an older image gets it with the agent's update. Their
+  PR is set in the bbappend: raise it there whenever the patches change (the script stops and
+  says so if you forget).
 * `--local DIR --serve 8765`: write the feed to a folder and serve it on the LAN instead (for
   testing: point a board's `/etc/apt/sources.list.d/ara-demos.sources` at
   `http://<build machine>:8765/`).

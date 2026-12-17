@@ -4,7 +4,7 @@
   "summary": "The Future Electronics assistant for the Ara240 demos.",
   "aliases": ["agent", "assistant", "demo agent"],
   "main_package": "future-demo-agent",
-  "packages": ["future-demo-agent", "ara-demos-update"],
+  "packages": ["future-demo-agent", "ara-demos-update", "qtbase"],
   "kind": "service",
   "hidden": true,
   "order": 99

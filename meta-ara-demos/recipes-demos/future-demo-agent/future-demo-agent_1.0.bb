@@ -77,9 +77,12 @@ SYSTEMD_AUTO_ENABLE:${PN} ?= "enable"
 # Only the Python standard library and PySide6 from the image: no pip/uv download on the board.
 # ttf-noto-emoji-color (meta-oe): the Noto Color Emoji font, for the weather icons and other emoji.
 # The model (about 10.5 GB) is downloaded once, by bacnet-demo-setup or from the agent's window.
+# qtbase r1+: this layer's Wayland cursor fixes (see dynamic-layers/qt6-layer); a board flashed
+# with an older image gets it from the update feed with the agent
 # e2fsprogs-resize2fs and the util-linux tools: the "Download the model" button grows the root
 # partition when the model doesn't fit (model_setup.py)
 RDEPENDS:${PN} = " \
+    qtbase (>= 6.11.2-r1) \
     ara-demos-update \
     eiq-aaf-connector \
     imx-nxp-ara2 \

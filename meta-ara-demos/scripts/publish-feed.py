@@ -65,6 +65,11 @@ FEED_LAYERS = [LAYER] + [os.path.abspath(d) for d in _extra.split(":") if d and 
 # published with it, so boards can install it. Refresh it from a freshly flashed board with
 #   ssh root@<board> "dpkg-query -W -f '\${Package}\\n'" > scripts/feed-base-packages.txt
 BASE_LIST = os.path.join(LAYER, "scripts", "feed-base-packages.txt")
+# Packages of other layers' recipes that this layer patches (dynamic-layers/*/...bbappend), for
+# boards flashed before the fix: {recipe: [its packages to publish]}. Their bbappend sets a PR newer
+# than the images' (raise it there with each change: this script can't raise it for you).
+#   qtbase: the Wayland cursor fixes (the Demo Agent froze, or its mouse pointer was invisible)
+FIXED = {"qtbase": ["qtbase"]}
 
 
 def run(cmd, **kw):
@@ -265,7 +270,7 @@ def main():
         print("== layers: " + ", ".join(os.path.basename(x) for x in FEED_LAYERS), flush=True)
     ensure_key()  # first: ara-demos-update ships its public half
     if not a.no_build:
-        bitbake([r for r, _ in recs])
+        bitbake([r for r, _ in recs] + sorted(FIXED))
 
     # what the feed has now
     local_old = a.local and os.path.exists(os.path.join(a.local, "manifest.json"))
@@ -291,6 +296,22 @@ def main():
                     bumps.append((recipe, bb))
                 elif old and newer(old["version"], ver):
                     sys.exit(f"{pkg}: the feed has {old['version']}, newer than the built {ver}; raise PV/PR in {bb}")
+        for recipe, pkgs in sorted(FIXED.items()):
+            for pkg, deb in built_packages(recipe).items():
+                if pkg not in pkgs:
+                    continue
+                ver, h = deb_field(deb, "Version"), content_hash(deb)
+                old = manifest.get(pkg)
+                current[pkg] = {"version": ver, "hash": h, "file": os.path.basename(deb), "path": deb,
+                                "size": os.path.getsize(deb), "recipe": recipe, "fixed": True}
+                if old and old["version"] == ver and old["hash"] != h:
+                    sys.exit(f"{pkg}: its contents changed but not its version {ver}: raise PR in "
+                             f"this layer's {recipe} bbappend")
+                elif old and newer(old["version"], ver):
+                    sys.exit(f"{pkg}: the feed has {old['version']}, newer than the built {ver}")
+            missing = [p for p in pkgs if p not in current]
+            if missing:
+                sys.exit(f"{', '.join(missing)}: not built (bitbake {recipe})")
         bumps = sorted(set(bumps))
         if not bumps:
             break

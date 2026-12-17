@@ -1,0 +1,106 @@
+From: Future Electronics Ara240 demos
+Subject: [PATCH] wayland: set the cursor after a wl_pointer.enter with serial 0
+
+Weston 15 creates a seat's pointer only at the first event of a mouse. That
+event focuses the surface under the pointer before its client has bound
+wl_pointer, so the client then gets wl_pointer.enter with the serial Weston
+never assigned: 0. Qt took serial 0 to mean "no enter" and never set a cursor,
+so the pointer stayed invisible over a fullscreen window (it never leaves it to
+enter again). Seen on an i.MX95 board (Weston 15.0.1, Qt 6.11.2): after boot,
+the mouse was hidden behind the Demo Agent's window. Count the enters instead,
+and set the cursor while a surface of ours has the pointer focus. Weston
+accepts set_cursor with that serial.
+
+Upstream-Status: Pending
+
+diff -ru a/src/plugins/platforms/wayland/qwaylandcursorsurface_p.h b/src/plugins/platforms/wayland/qwaylandcursorsurface_p.h
+--- a/src/plugins/platforms/wayland/qwaylandcursorsurface_p.h	2026-12-17 10:20:04.288346753 -0700
++++ b/src/plugins/platforms/wayland/qwaylandcursorsurface_p.h	2026-12-17 10:20:11.137673059 -0700
+@@ -36,7 +36,7 @@
+ 
+     void reset()
+     {
+-        m_setSerial = 0;
++        m_setEnter = 0;   // set_cursor again at the next update (enter counts start at 1)
+         m_hotspot = QPoint();
+     }
+ 
+@@ -47,10 +47,11 @@
+         // Calling code needs to ensure buffer scale is supported if != 1
+         Q_ASSERT(bufferScale == 1 || version() >= 3);
+ 
+-        auto enterSerial = m_pointer->mEnterSerial;
+-        if (m_setSerial < enterSerial || m_hotspot != hotspot) {
++        // set_cursor once for each enter (whatever its serial, which may be 0) and hotspot
++        const uint enterCount = m_pointer->mEnterCount;
++        if (m_setEnter != enterCount || m_hotspot != hotspot) {
+             m_pointer->set_cursor(m_pointer->mEnterSerial, object(), hotspot.x(), hotspot.y());
+-            m_setSerial = enterSerial;
++            m_setEnter = enterCount;
+             m_hotspot = hotspot;
+         }
+ 
+@@ -80,7 +81,7 @@
+ private:
+     QScopedPointer<WlCallback> m_frameCallback;
+     InputDevice *m_pointer = nullptr;
+-    uint m_setSerial = 0;
++    uint m_setEnter = 0;   // the pointer enter (count) the cursor was last set for
+     QPoint m_hotspot;
+     int m_outputScale = 0;  // the output scale the cursor was last updated for
+ };
+diff -ru a/src/plugins/platforms/wayland/qwaylandinputdevice.cpp b/src/plugins/platforms/wayland/qwaylandinputdevice.cpp
+--- a/src/plugins/platforms/wayland/qwaylandinputdevice.cpp	2026-12-17 10:20:04.288346753 -0700
++++ b/src/plugins/platforms/wayland/qwaylandinputdevice.cpp	2026-12-17 10:20:04.289346801 -0700
+@@ -237,7 +237,7 @@
+ 
+ void QWaylandInputDevice::Pointer::updateCursor()
+ {
+-    if (mEnterSerial == 0)
++    if (!mFocus)   // not over one of our surfaces (an enter's serial may be 0)
+         return;
+ 
+     auto shape = seat()->mCursor.shape;
+@@ -704,6 +704,7 @@
+ 
+     mParent->mSerial = serial;
+     mEnterSerial = serial;
++    ++mEnterCount;
+ 
+     if (!mParent->mQDisplay->lastInputDevice()) {
+         mParent->mQDisplay->setLastInputDevice(mParent, serial, window);
+diff -ru a/src/plugins/platforms/wayland/qwaylandinputdevice_p.h b/src/plugins/platforms/wayland/qwaylandinputdevice_p.h
+--- a/src/plugins/platforms/wayland/qwaylandinputdevice_p.h	2026-12-17 10:20:04.288346753 -0700
++++ b/src/plugins/platforms/wayland/qwaylandinputdevice_p.h	2026-12-17 10:20:04.288346753 -0700
+@@ -354,6 +354,9 @@
+     QWaylandInputDevice *mParent = nullptr;
+     QPointer<QWaylandSurface> mFocus;
+     uint32_t mEnterSerial = 0;
++    // Counts wl_pointer.enter events: 0 is a valid enter serial (Weston sends it when the
++    // pointer was focused before the client bound wl_pointer), so the serial can't tell.
++    uint mEnterCount = 0;
+ #if QT_CONFIG(cursor)
+     struct {
+         QScopedPointer<QWaylandCursorShape> shape;
+diff -ru a/src/plugins/platforms/wayland/qwaylandtabletv2.cpp b/src/plugins/platforms/wayland/qwaylandtabletv2.cpp
+--- a/src/plugins/platforms/wayland/qwaylandtabletv2.cpp	2026-12-17 10:31:08.902829131 -0700
++++ b/src/plugins/platforms/wayland/qwaylandtabletv2.cpp	2026-12-17 10:31:08.903829178 -0700
+@@ -420,6 +420,7 @@
+ 
+     m_tabletSeat->seat()->mSerial = serial;
+     mEnterSerial = serial;
++    ++mEnterCount;
+ 
+     if (Q_UNLIKELY(!surface)) {
+         qCDebug(lcQpaWayland) << "Ignoring zwp_tablet_tool_v2_proximity_v2 with no surface";
+diff -ru a/src/plugins/platforms/wayland/qwaylandtabletv2_p.h b/src/plugins/platforms/wayland/qwaylandtabletv2_p.h
+--- a/src/plugins/platforms/wayland/qwaylandtabletv2_p.h	2026-12-17 10:31:08.902829131 -0700
++++ b/src/plugins/platforms/wayland/qwaylandtabletv2_p.h	2026-12-17 10:31:08.902829131 -0700
+@@ -144,6 +144,7 @@
+     quint64 m_uid = 0;
+ 
+     uint32_t mEnterSerial = 0;
++    uint mEnterCount = 0;   // proximity_in events (CursorSurface sets the cursor once for each)
+ #if QT_CONFIG(cursor)
+     struct
+     {
