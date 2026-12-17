@@ -119,10 +119,15 @@ def main():
             say("network link lost, clock left as it is")
             return
         time.sleep(0.5)
-    addrs = resolve(SERVER, min(8.0, max(1.0, left())))
-    if not addrs:
-        say(f"can't resolve {SERVER} (no internet?), clock left as it is")
-        return
+    # DHCP gives the address a moment before connman has the DNS servers: try until the deadline
+    while True:
+        addrs = resolve(SERVER, min(8.0, max(1.0, left())))
+        if addrs:
+            break
+        if left() <= 1 or not link_up():
+            say(f"can't resolve {SERVER} (no internet?), clock left as it is")
+            return
+        time.sleep(1)
     for addr in addrs[:4] * 2:             # each server twice: the first packet can be lost
         if left() <= 0:
             break
