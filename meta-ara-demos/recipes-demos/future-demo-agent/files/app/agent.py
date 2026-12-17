@@ -584,6 +584,7 @@ class Agent:
         self.tools = Tools(registry, weather, knowledge, bluetooth, news, stocks)
         self.history = []           # [{"role": "user"|"assistant", "content": str}]
         self.last_facts = ""        # the last tool result, for follow-up questions
+        self._cached = None         # the start of the connector's last request, if it had the tools (see prime)
         self._stop = False
 
     def stop(self):
@@ -776,6 +777,35 @@ class Agent:
             emit("text", reply)
         return reply
 
+    def warm_up(self):
+        """A one-token request with the tools, as soon as the model is ready. At the first request
+        with tools, the eIQ AAF Connector builds the index it uses to keep tool calls well-formed
+        (about 45 s on the i.MX95) and keeps it until it restarts: done here, the first question
+        that the model answers itself doesn't wait for it. Returns the seconds it took."""
+        self._cached = None
+        return self.prime()
+
+    def prime(self):
+        """Have the connector read this agent's prompt (system prompt, tools, history) again, if its
+        last request with the tools started differently: a one-token request. The connector keeps
+        what it read for the previous request and reuses the part the next one starts with, and the
+        system prompt with the tools is about 1,500 tokens (12-13 s on the Ara240). Primed after a
+        question that ended with another prompt (a reply about a tool result, a changed "latest
+        tool result"), the next question the model answers itself starts in 1.5-2.5 s instead.
+        Returns the seconds it took, or None if the connector already had it, or if another demo
+        that uses the model is running: the connector doesn't keep two requests at a time apart
+        (each answer gets words from the other), so this mustn't send one behind its back."""
+        if self.reg.model_users():
+            return None
+        messages = self._budget_messages(self.system_prompt(), [{"role": "user", "content": "Hi"}])
+        c = self._cached
+        if c and c[0] == messages[0] and (len(messages) == 2 or (len(c) > 1 and c[1] == messages[1])):
+            return None   # same system prompt, and the history starts the same (or there is none)
+        t0 = time.monotonic()
+        self.llm.chat(messages, tools=self.tools.schemas(), max_tokens=1)
+        self._cached = messages[:2]
+        return time.monotonic() - t0
+
     def _model_turn(self, messages, tools, emit, max_tokens=REPLY_TOKENS):
         """One streamed model turn: (clean text, tool calls)."""
         shown = []
@@ -785,6 +815,8 @@ class Agent:
             emit("text", t)
 
         f = StreamFilter(out)
+        # what the connector will have read (see prime): this prompt start with the tools, or another
+        self._cached = [dict(m) for m in messages[:2]] if tools else None
         raw, calls = self.llm.chat(messages, tools=tools, max_tokens=max_tokens, on_text=f.feed,
                                    should_stop=lambda: self._stop or f.runaway())
         if f.runaway():

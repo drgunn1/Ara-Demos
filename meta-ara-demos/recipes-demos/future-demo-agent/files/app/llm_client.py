@@ -10,7 +10,9 @@ library is used, so the agent needs no extra packages on the board.
 """
 import http.client
 import json
+import math
 import os
+import re
 import socket
 import subprocess
 import time
@@ -31,6 +33,22 @@ CONNECTOR_UNIT = "eiq-aaf-connector.service"
 # boards run from an SD card: measured on a UHS-I (SDR104) card, the connector answered 40 to
 # 74 s after the agent started and loaded the 10.5 GB model in 164 to 168 s; slower cards take
 # longer.  From an NVMe SSD: 35 s and 55 s.
+# Pieces as Qwen's tokenizer splits text before BPE: words (with their space), single digits,
+# punctuation runs. A word of up to 10 letters is one token, a longer one about one per 9 letters:
+# within 1% of the real Qwen2.5 token count over the agent's prompts and answers.
+_PIECES = re.compile(r"'(?:s|t|re|ve|m|ll|d)\b| ?[A-Za-z]+| ?\d| ?[^\sA-Za-z\d]+|\s+")
+
+
+def estimate_tokens(text):
+    """Qwen2.5 tokens in text, estimated (the connector doesn't report them when streaming, and it
+    streams about one word per chunk, so counting chunks says 1.27 times too few)."""
+    n = 0
+    for p in _PIECES.findall(text):
+        w = p.strip()
+        n += math.ceil(len(w) / 9) if w.isalpha() and len(w) > 10 else 1
+    return n
+
+
 LOAD_TIMES = {"sd": (60.0, 170.0), "nvme": (35.0, 55.0)}
 
 
@@ -117,7 +135,7 @@ class Connector:
         self.port = u.port or 80
         self.model = model
         self.timeout = timeout
-        self.last_rate = None   # tokens/s of the last answer (approximate, from streamed chunks)
+        self.last_rate = None   # tokens/s of the last answer (estimate_tokens over the streamed text)
 
     # ------------------------------------------------------------ model management
     def _request(self, method, path, body=None, timeout=5):
@@ -244,6 +262,7 @@ class Connector:
         finally:
             conn.close()
         if t_first is not None and chunks > 1:
-            dt = time.monotonic() - t_first
-            self.last_rate = (chunks - 1) / dt if dt > 0 else None
+            dt = time.monotonic() - t_first   # tokens after the first chunk, over the time they took
+            toks = estimate_tokens("".join(content)) - estimate_tokens(content[0])
+            self.last_rate = toks / dt if dt > 0 and toks > 0 else None
         return "".join(content), [calls[k] for k in sorted(calls)]

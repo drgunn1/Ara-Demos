@@ -26,6 +26,8 @@ Manifest fields (all but id and title optional):
                    its version is then "git <commit>" if the folder is a git checkout, else "local"
   requires_files   [{"path", "hint"}]: files that must be there before it can start
   conflicts        ids of demos to stop before this one starts
+  uses_model       true: it sends requests to the eIQ AAF Connector too (the agent doesn't
+                   send background ones while it runs)
   hidden           true: not offered as a demo (the agent itself), still checked for updates
   controller       "bluetooth": a game played with a game controller; before starting it the agent
                    offers to bring up Bluetooth and pair a wireless controller (agent.py)
@@ -229,6 +231,11 @@ class Registry:
         if m.get("service") and len(states) == len(units) and states[-1] == "failed":
             return "failed"
         return "stopped"
+
+    def model_users(self):
+        """Titles of the running demos that use the AI model too (manifest "uses_model": true)."""
+        return [m["title"] for m in self.demos.values()
+                if m.get("uses_model") and self.run_state(m) in ("running", "starting")]
 
     def url(self, m):
         return m["url"].replace("{ip}", board_ip()) if m.get("url") else None

@@ -694,6 +694,7 @@ class AgentWindow(QWidget):
             if autoupdate.enabled() else None
         self.auto_running = False
         self.auto_offer = None       # updates found while the user was busy, offered when idle
+        self.warming = False         # the warm-up request (agent.warm_up) is running
         self.boot_done = False       # the start-up loading screen (AI model) was shown or isn't needed
         self.active_flow = None      # the game-controller card that may still start a game
         agent.llm_ready = lambda: self.llm_state == "ready"
@@ -923,7 +924,8 @@ class AgentWindow(QWidget):
         self.input.clear()
         self._add(Turn(True, text))
         turn = Turn(False)
-        turn.set_hint("Thinking…")
+        turn.set_hint("Thinking… (the first answer after start-up can take a minute longer)"
+                      if self.warming else "Thinking…")
         self._add(turn)
         self.set_busy(True)
         emit = lambda kind, data: self.bridge.event.emit(turn, kind, data)  # noqa: E731
@@ -934,6 +936,13 @@ class AgentWindow(QWidget):
             except Exception as e:  # noqa: BLE001
                 emit("text", f"Sorry, something went wrong: {e}")
                 emit("done", "")
+            if self.llm_state == "ready" and not self.warming:
+                try:   # while the user reads the answer: the next question then starts sooner
+                    dt = self.agent.prime()
+                    if dt is not None:
+                        print(f"[gui] prompt primed in {dt:.1f} s", flush=True)
+                except Exception as e:  # noqa: BLE001 - only a head start
+                    print(f"[gui] priming failed: {e}", flush=True)
         threading.Thread(target=work, daemon=True).start()
 
     def direct(self, tool, args):
@@ -1493,6 +1502,8 @@ class AgentWindow(QWidget):
             self.llm_state, self.llm_since = state, time.monotonic()
             if state == "ready" and was in ("loading", "absent"):
                 self.say("The AI model is loaded on the Ara240. Ask me anything about the demos.")
+            if state == "ready":
+                self._warm_up()
         if hasattr(self, "loading"):
             self._boot_screen(state)
         text, bg, fg = LLM_PILLS.get(state, LLM_PILLS["down"])
@@ -1519,6 +1530,23 @@ class AgentWindow(QWidget):
             self.say("The eIQ AAF Connector, which runs the AI model on the Ara240, isn't answering. "
                      "If it isn't installed yet, run `/usr/share/eiq/aaf-connector/install.sh` once; otherwise "
                      "check `systemctl status eiq-aaf-connector`. The buttons still work in the meantime.")
+
+    def _warm_up(self):
+        """Each time the model becomes ready (the connector started or restarted, which empties its
+        cache): a one-token request with the tools, so the first question isn't the one that waits
+        about 45 s for the connector to build its tool-call index (see Agent.warm_up)."""
+        if self.warming:
+            return
+        self.warming = True
+
+        def work():
+            try:
+                print(f"[gui] warm-up done in {self.agent.warm_up():.1f} s", flush=True)
+            except Exception as e:  # noqa: BLE001 - only a head start: the first question does it then
+                print(f"[gui] warm-up failed: {e}", flush=True)
+            finally:
+                self.warming = False
+        threading.Thread(target=work, daemon=True).start()
 
     @staticmethod
     def _setup_active():

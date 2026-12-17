@@ -280,6 +280,35 @@ class TestAgent(unittest.TestCase):
         self.assertIn("tools", self.fake.requests[0])
         self.assertEqual(self.fake.requests[1]["messages"][-1]["role"], "tool")
 
+    def test_warm_up_sends_the_tools(self):
+        self.assertGreaterEqual(self.ag.warm_up(), 0)
+        req = self.fake.requests[0]
+        self.assertEqual(req["max_tokens"], 1)
+        self.assertEqual(req["tools"], self.ag.tools.schemas())   # the same index as the questions'
+        self.assertEqual(req["messages"][0]["content"], self.ag.system_prompt())
+
+    def test_prime_only_when_the_prompt_start_changed(self):
+        self.fake.replies = ["The Calgary Flames won it."]
+        collect(self.ag, "who won the 1989 Stanley Cup?")        # the model answers, with the tools
+        self.assertIsNone(self.ag.prime())                        # the connector has this prompt start
+        self.assertEqual(len(self.fake.requests), 1)
+        self.fake.replies = ["You have three demos."]
+        collect(self.ag, "What demos are available?")             # a reply about a tool result
+        self.assertGreaterEqual(self.ag.prime(), 0)               # another prompt last: read ours again
+        req = self.fake.requests[-1]
+        self.assertEqual((req["max_tokens"], req["tools"]), (1, self.ag.tools.schemas()))
+        self.assertIn("Latest tool result", req["messages"][0]["content"])
+        self.assertIsNone(self.ag.prime())
+        self.fake.replies = ["The Edmonton Oilers won it."]
+        collect(self.ag, "and in 1990?")
+        nxt = self.fake.requests[-1]["messages"]
+        self.assertEqual(nxt[:-1], req["messages"][:-1])           # starts the way the primed one did
+
+    def test_no_priming_while_another_demo_uses_the_model(self):
+        self.ag.reg.model_users = lambda: ["Snow Finder"]
+        self.assertIsNone(self.ag.warm_up())
+        self.assertEqual(self.fake.requests, [])
+
     def test_model_writes_tool_call_as_text(self):
         self.fake.replies = ['<tool_call>\n{"name": "run_demo", "arguments": {"demo": "future-beets"}}\n</tool_call>',
                              "Future Beets is starting on the screen."]

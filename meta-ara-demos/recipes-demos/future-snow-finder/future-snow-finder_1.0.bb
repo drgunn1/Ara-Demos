@@ -7,7 +7,7 @@ Also listed in the Demo Agent (/usr/share/ara-demos/demos.d), which can start it
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r4"
+PR = "r5"
 
 LICENSE = "Proprietary"
 LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=578ef6865ae9a49a070dd7036cde8a52"

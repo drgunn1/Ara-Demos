@@ -27,6 +27,7 @@
     "future-agentic-nms-capture"
   ],
   "kind": "web",
+  "uses_model": true,
   "service": "bacnet-backend.service",
   "stop_also": [
     "bacnet-mcp.service"

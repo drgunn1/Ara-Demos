@@ -60,6 +60,15 @@ class TestLoadWatchdog(unittest.TestCase):
         self.assertEqual(len(self.run_for(2000)), LoadWatchdog.MAX_RESTARTS)
 
 
+class TestEstimateTokens(unittest.TestCase):
+    def test_close_to_qwen(self):
+        from llm_client import estimate_tokens
+        # 28 tokens with the Qwen2.5 tokenizer
+        self.assertAlmostEqual(estimate_tokens("The 1989 Stanley Cup was won by the Calgary Flames. Would "
+                                               "you like to know more about the team or the season?"), 28, delta=2)
+        self.assertEqual(estimate_tokens(""), 0)
+
+
 class TestModelStorage(unittest.TestCase):
     def test_storage(self):
         import tempfile
