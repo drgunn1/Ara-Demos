@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f171d">
+<title>Snow Finder</title>
+<style>
+  :root {
+    --bg: #0f171d; --panel: #18232b; --tile: #1f2d37; --line: #2c3d49; --text: #e8f1f6; --dim: #a5b4bd;
+    --ice: #7fd4ff; --deep: #2f8fd0; --green: #00a651; --open: #5fd38d; --closed: #ff8a80; --amber: #f5b301;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif; }
+  button, input, select { font: inherit; color: inherit; }
+  header { display: flex; align-items: center; gap: 14px; padding: 12px 16px; background: var(--panel);
+    border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+  header img { height: 38px; background: #fff; border-radius: 6px; padding: 3px 6px; }
+  header h1 { font-size: 22px; margin: 0; white-space: nowrap; }
+  header .sub { color: var(--dim); font-size: 13px; }
+  .pill { margin-left: auto; padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 700;
+    white-space: nowrap; background: #7a2a25; }
+  .pill.ready { background: var(--green); } .pill.loading, .pill.absent { background: var(--amber); color: #121a20; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 16px; max-width: 1400px; margin: 0 auto; }
+  main > section { min-width: 0; }
+  @media (min-width: 960px) { main { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: start; }
+    #chatpanel { position: sticky; top: 80px; } }
+  @media (max-width: 560px) { header .sub, header img { display: none; } main { padding: 10px; }
+    header { flex-wrap: wrap; gap: 6px 12px; } .pill { margin-left: 0; font-size: 12px; } }
+  section.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  h2 { margin: 0 0 4px; font-size: 20px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .chips { display: flex; gap: 8px; overflow-x: auto; padding: 8px 0; scrollbar-width: none; }
+  .chips::-webkit-scrollbar { display: none; }
+  .chip { border: 1.5px solid var(--deep); background: transparent; border-radius: 999px; padding: 6px 14px;
+    font-weight: 700; white-space: nowrap; cursor: pointer; }
+  .chip.on { background: var(--deep); }
+  .small { color: var(--dim); font-size: 13px; }
+  .hint { color: var(--dim); font-size: 13px; font-style: italic; }
+  .rank { display: grid; grid-template-columns: 34px 1fr auto; gap: 4px 12px; align-items: center;
+    background: var(--tile); border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin: 10px 0;
+    cursor: pointer; }
+  .rank.first { border-color: var(--deep); }
+  .rank .n { font-size: 26px; font-weight: 800; color: var(--ice); text-align: center; grid-row: span 3; }
+  .rank .name { font-weight: 800; font-size: 18px; }
+  .rank .amt { font-size: 26px; font-weight: 800; color: var(--ice); text-align: right; grid-row: span 2; white-space: nowrap; }
+  @media (max-width: 560px) { .rank .amt { font-size: 21px; } .rank .name { font-size: 16px; } }
+  .rank .bar { grid-column: 2 / 4; height: 8px; background: #0b1216; border-radius: 4px; overflow: hidden; }
+  .rank .bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--deep), var(--ice)); }
+  .badge { font-size: 13px; font-weight: 800; margin-left: 6px; white-space: nowrap; }
+  .badge.open { color: var(--open); } .badge.closed { color: var(--closed); } .badge.none { color: var(--dim); }
+  .badge span { color: var(--dim); font-weight: 400; }
+  .empty { text-align: center; padding: 30px 8px; color: var(--dim); }
+  #log { display: flex; flex-direction: column; gap: 10px; max-height: 60vh; overflow-y: auto; padding: 6px 0; }
+  @media (min-width: 960px) { #log { max-height: calc(100vh - 330px); } }
+  .msg { max-width: 90%; padding: 10px 14px; border-radius: 14px; white-space: pre-wrap; }
+  .me { align-self: flex-end; background: var(--green); }
+  .bot { align-self: flex-start; background: var(--tile); }
+  .status { align-self: flex-start; color: var(--dim); font-size: 13px; font-style: italic; }
+  .card { background: #142029; border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+  .card h3 { margin: 0; font-size: 18px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 10px 0; }
+  .stat { background: var(--tile); border-radius: 10px; padding: 8px; }
+  .stat b { display: block; color: var(--ice); font-size: 20px; }
+  .stat small { color: var(--dim); font-size: 12px; }
+  .days { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px; text-align: center; }
+  .day { background: var(--tile); border-radius: 10px; padding: 6px 2px; font-size: 13px; }
+  .day .ic { font-size: 24px; } .day b.s { color: var(--ice); }
+  .toprow { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; }
+  .toprow b.v { color: var(--ice); }
+  form { display: flex; gap: 8px; margin-top: 8px; }
+  form input { flex: 1; min-width: 0; background: #0b1216; border: 1.5px solid var(--deep); border-radius: 10px;
+    padding: 10px 12px; }
+  form button { background: var(--green); border: 0; border-radius: 10px; padding: 10px 18px; font-weight: 800;
+    cursor: pointer; }
+  form button:disabled { opacity: .5; }
+  footer { color: var(--dim); font-size: 12px; text-align: center; padding: 6px 16px 20px; }
+  footer a { color: var(--ice); }
+  .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <img src="/logo.svg" alt="Future Electronics">
+  <div>
+    <h1>❄ Snow Finder</h1>
+    <div class="sub">Live snow at ski resorts, and an AI ski guide on the NXP Ara240</div>
+  </div>
+  <div id="pill" class="pill">● connecting…</div>
+</header>
+<main>
+  <section class="panel" id="board">
+    <div class="row" style="justify-content:space-between">
+      <h2 id="boardtitle">Top 5 for fresh snow</h2>
+      <div class="row">
+        <button class="chip on" data-period="last_24h">Last 24 h</button>
+        <button class="chip" data-period="next_48h">Next 48 h</button>
+      </div>
+    </div>
+    <div class="chips" id="regions"></div>
+    <label class="toggle"><input type="checkbox" id="openonly"> Only resorts reported open</label>
+    <div id="ranks"><div class="empty">Checking the snow at ski resorts around the world…</div></div>
+    <div class="small" id="updated"></div>
+  </section>
+  <section class="panel" id="chatpanel">
+    <h2>Ask the ski guide</h2>
+    <div class="small">Qwen2.5-7B-Instruct, running on the NXP Ara240 NPU in the i.MX95 board. Tap a resort in the
+      top 5 for its report.</div>
+    <div class="chips" id="questions"></div>
+    <div id="log"></div>
+    <form id="ask">
+      <input id="q" placeholder="Ask about any ski resort…" autocomplete="off" maxlength="300" enterkeyhint="send">
+      <button id="send">Send</button>
+    </form>
+  </section>
+</main>
+<footer id="credits"></footer>
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const QUESTIONS = ["Best powder right now?", "Is Zermatt open?", "Best snow in Europe?",
+                   "Where will it snow next?", "Conditions at Whistler?", "Which resorts are open?"];
+const REGIONS = [["world", "World"], ["north_america", "North America"], ["europe", "Europe"],
+                 ["asia", "Asia"], ["southern", "Southern Hem."]];
+const PILLS = { ready: "● Qwen2.5-7B on Ara240: ready", loading: "◌ Loading Qwen2.5-7B…",
+  absent: "◌ Loading Qwen2.5-7B…", down: "● AI model offline", missing: "● AI model not downloaded" };
+let view = { region: "world", period: "last_24h", open: false };
+let busy = false;
+const sid = (() => {
+  try {
+    let s = localStorage.getItem("snowfinder-sid");
+    if (!s) { s = Math.random().toString(36).slice(2) + Date.now().toString(36); localStorage.setItem("snowfinder-sid", s); }
+    return s;
+  } catch (e) { return Math.random().toString(36).slice(2); }
+})();
+
+// tiny DOM helper: el("div", {class: "x"}, child, "text", ...); text is never parsed as HTML
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "style") e.style.cssText = v; else e.setAttribute(k, v);
+  }
+  for (const k of kids) if (k !== null && k !== undefined && k !== false) e.append(k instanceof Node ? k : String(k));
+  return e;
+}
+
+function badge(l, long) {
+  if (!l) return null;
+  if (l.state === "open") {
+    const n = l.total ? ` · ${l.open}/${l.total} lifts` : (l.open ? ` · ${l.open} lifts` : "");
+    return el("span", { class: "badge open" }, "● Open", el("span", {}, n));
+  }
+  if (l.state === "closed") return el("span", { class: "badge closed" }, "● Closed");
+  if (!long) return null;
+  return el("span", { class: "badge none" }, "● No live lift report",
+            el("span", {}, ` · usually ${l.usually_open ? "open" : "closed"} now`));
+}
+
+function hm(iso) {
+  if (!iso) return "";
+  const t = typeof iso === "number" ? new Date(iso * 1000) : new Date(iso);
+  if (isNaN(t)) return "";
+  const same = t.toDateString() === new Date().toDateString();
+  return t.toLocaleString([], same ? { hour: "2-digit", minute: "2-digit" }
+                                   : { weekday: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+// ------------------------------------------------------------------ the top 5
+function setupBoard() {
+  const box = $("#regions");
+  for (const [k, t] of REGIONS) {
+    box.append(el("button", { class: "chip" + (k === view.region ? " on" : ""), "data-region": k,
+      onclick: () => { view.region = k; loadTop(); } }, t));
+  }
+  document.querySelectorAll("[data-period]").forEach((b) =>
+    b.addEventListener("click", () => { view.period = b.dataset.period; loadTop(); }));
+  $("#openonly").addEventListener("change", (e) => { view.open = e.target.checked; loadTop(); });
+}
+
+async function loadTop() {
+  document.querySelectorAll("[data-region]").forEach((b) => b.classList.toggle("on", b.dataset.region === view.region));
+  document.querySelectorAll("[data-period]").forEach((b) => b.classList.toggle("on", b.dataset.period === view.period));
+  $("#openonly").checked = view.open;
+  $("#boardtitle").textContent = view.period === "last_24h" ? "Top 5 for fresh snow" : "Top 5 for snow on the way";
+  const qs = new URLSearchParams({ region: view.region, period: view.period, open: view.open ? "1" : "0" });
+  let d;
+  try {
+    const r = await fetch("/api/top?" + qs);
+    d = await r.json();
+    if (d.error) throw new Error(d.error);
+  } catch (e) {
+    $("#ranks").replaceChildren(el("div", { class: "empty" }, "Couldn't get the snow data: " + e.message));
+    return;
+  }
+  const ranks = $("#ranks");
+  ranks.replaceChildren();
+  if (!d.rows.length) {
+    ranks.append(el("div", { class: "empty" }, view.open ? "No resort here has a live lift report saying it's open."
+                                                         : "No resort here is in its ski season right now."));
+  }
+  const best = Math.max(0, ...d.rows.map((r) => r[d.period] || 0));
+  d.rows.forEach((r, i) => {
+    const pct = best > 0 ? Math.round(100 * (r[d.period] || 0) / best) : 0;
+    const where = [r.country, r.area, r.fmt.elev].filter(Boolean).join(" · ");
+    ranks.append(el("div", { class: "rank" + (i === 0 ? " first" : ""), title: "Report for " + r.name,
+        onclick: () => send(`How are conditions at ${r.name}?`) },
+      el("div", { class: "n" }, i + 1),
+      el("div", {}, el("span", { class: "name" }, r.name), badge(r.lifts)),
+      el("div", { class: "amt" }, r.fmt.amount),
+      el("div", { class: "small" }, where),
+      el("div", { class: "small", style: "grid-column: 2 / 4" },
+         `${r.icon} ${r.fmt.temp} ${r.text} · depth ${r.fmt.depth}`),
+      el("div", { class: "bar" }, el("i", { style: `width:${pct}%` }))));
+  });
+  $("#updated").textContent = d.updated
+    ? `Updated ${hm(d.updated)} · ${d.checked} resorts in season checked · tap a resort for its report` : "";
+  credits(d.credits);
+}
+
+function credits(c) {
+  if (!c) return;
+  $("#credits").replaceChildren(
+    c.weather, c.lifts ? " · " + c.lifts : "", el("br"),
+    "Snow and weather are weather-model data at each resort's elevation, not the resort's own report. ",
+    "Check lifts and grooming with the resort before you go.");
+}
+
+// ------------------------------------------------------------------ the ski guide
+function scrollLog() { const l = $("#log"); l.scrollTop = l.scrollHeight; }
+
+function reportCard(c) {
+  const n = c.now || {};
+  const f = c.fmt || {};
+  const card = el("div", { class: "card" },
+    el("h3", {}, c.name),
+    el("div", { class: "small" }, [c.area, c.country].filter(Boolean).join(", ") + ` · ${f.elev} · local time ${(c.local_time || "").slice(-5)}`));
+  if (c.geocoded) card.append(el("div", { class: "hint" },
+    `Not in my list of ski resorts: this is the weather at the place of that name (${c.lat.toFixed(2)}, ${c.lon.toFixed(2)}).`));
+  const l = c.lifts;
+  if (l) {
+    card.append(el("div", { style: "font-size:17px; margin-top:6px" }, badge(l, true)));
+    if (!l.estimate) card.append(el("div", { class: "hint" }, (l.as_of ? `Lift report from ${hm(l.as_of)} · ` : "") + (l.credit || "")));
+    if (l.summer) card.append(el("div", { class: "hint" }, "Outside the ski season: these may be summer lifts."));
+  } else if (!c.in_season) card.append(el("div", { class: "hint" }, "Usually closed at this time of year."));
+  card.append(el("div", { class: "stats" },
+    ...[["New snow 24 h", f.last_24h], ["72 h", f.last_72h], ["7 days", f.last_7d], ["Snow depth", f.depth]]
+      .map(([k, v]) => el("div", { class: "stat" }, el("b", {}, v), el("small", {}, k)))));
+  const temps = c.top > c.base ? `${f.temp_top} summit / ${f.temp_base} base` : f.temp;
+  card.append(el("div", {}, `${n.icon || ""} `, el("b", {}, (n.text || "").replace(/^./, (x) => x.toUpperCase())),
+    `, ${temps} · wind ${f.wind} (gusts ${f.gusts}) · freezing level ${f.freezing_level}`));
+  card.append(el("div", { class: "days" }, ...(c.days || []).map((d) =>
+    el("div", { class: "day" }, el("b", {}, d.label), el("div", { class: "ic" }, d.icon),
+       el("b", { class: "s" }, "❄ " + d.fmt.snow), el("div", { class: "small" }, `${d.fmt.low} / ${d.fmt.high}`)))));
+  return card;
+}
+
+function topCard(c) {
+  const card = el("div", { class: "card" }, el("h3", {}, c.title));
+  c.rows.forEach((r, i) => card.append(el("div", { class: "toprow" },
+    el("span", {}, el("b", {}, `${i + 1}. ${r.name}`), " ", el("span", { class: "small" }, r.country), badge(r.lifts)),
+    el("b", { class: "v" }, r.fmt.amount))));
+  if (!c.rows.length) card.append(el("div", { class: "small" }, "No resorts to show."));
+  return card;
+}
+
+function send(text) {
+  text = (text || "").trim();
+  if (!text || busy) return;
+  busy = true;
+  $("#send").disabled = true;
+  $("#q").value = "";
+  const log = $("#log");
+  log.append(el("div", { class: "msg me" }, text));
+  const status = el("div", { class: "status" }, "…");
+  log.append(status);
+  let bubble = null;
+  scrollLog();
+  const es = new EventSource("/api/ask?" + new URLSearchParams({ q: text, sid }));
+  const finish = () => { es.close(); status.remove(); busy = false; $("#send").disabled = false; scrollLog(); };
+  es.addEventListener("status", (e) => { status.textContent = JSON.parse(e.data).data; scrollLog(); });
+  es.addEventListener("text", (e) => {
+    const t = JSON.parse(e.data).data;
+    if (!bubble) { if (!t.trim()) return; bubble = el("div", { class: "msg bot" }); log.insertBefore(bubble, status); }
+    bubble.textContent += t;
+    scrollLog();
+  });
+  es.addEventListener("card", (e) => {
+    const c = JSON.parse(e.data).data;
+    const node = c.type === "report" ? reportCard(c) : c.type === "top" ? topCard(c)
+      : el("div", { class: "card" }, "⚠ " + (c.message || "error"));
+    log.insertBefore(node, status);
+    bubble = null;          // the reply text goes after the card
+    if (c.type === "top") { view.region = c.region; view.period = c.period; view.open = !!c.open_only; loadTop(); }
+    scrollLog();
+  });
+  es.addEventListener("done", finish);
+  es.onerror = () => {
+    if (busy) { log.insertBefore(el("div", { class: "status" }, "Lost the connection to the board."), status); }
+    finish();
+  };
+}
+
+function setupChat() {
+  const box = $("#questions");
+  for (const q of QUESTIONS) box.append(el("button", { class: "chip", onclick: () => send(q) }, q));
+  $("#ask").addEventListener("submit", (e) => { e.preventDefault(); send($("#q").value); });
+  $("#log").append(el("div", { class: "msg bot" },
+    "Hi! I'm Snow Finder. Ask me where the best snow is, whether a resort is open, or how conditions are at any ski resort."));
+}
+
+async function pollState() {
+  try {
+    const d = await (await fetch("/api/state")).json();
+    const p = $("#pill");
+    p.textContent = PILLS[d.model] || PILLS.down;
+    p.className = "pill " + d.model;
+    credits(d.credits);
+  } catch (e) {
+    $("#pill").textContent = "● board not reachable";
+    $("#pill").className = "pill";
+  }
+}
+
+setupBoard();
+setupChat();
+loadTop();
+pollState();
+setInterval(pollState, 10000);
+setInterval(loadTop, 10 * 60 * 1000);
+</script>
+</body>
+</html>

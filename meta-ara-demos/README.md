@@ -217,10 +217,18 @@ connector does for its own environment. So the first start needs internet access
 First start on a new image:
 
 ```sh
+bacnet-demo-setup                         # grow the root partition, download the LLM (once)
 /usr/share/eiq/aaf-connector/install.sh   # the connector, its service and uv (NXP, once)
 bacnet-demo-setup                         # the demo's Python environment (once, or automatic)
 systemctl enable --now bacnet-backend     # start the demo now and at every boot
 ```
+
+A freshly flashed image has a root partition only as big as its files. `bacnet-demo-setup`
+first grows the root partition and its ext4 filesystem to the end of the SD card or eMMC
+(while running; nothing is formatted), so the 10.5 GB model and the Python environments fit.
+Run it before the connector's `install.sh`, which needs that space too. On its first run the
+Python step stops because uv is not installed yet; that is expected. Set `GROW_ROOT=0` to skip
+the resize.
 
 `bacnet-backend.service` waits until the connector has loaded the model (1 to 3 minutes after
 boot) and starts `bacnet-mcp.service` first, which runs `bacnet-demo-setup` if it has not run yet.
@@ -385,6 +393,7 @@ future-snow-finder                  # full screen on the Weston display
 future-snow-finder --windowed       # in a window
 future-snow-finder --top europe     # the top 5 in a terminal (no model needed)
 future-snow-finder --cli            # chat in a terminal, e.g. over SSH
+future-snow-finder --web            # only the web page, http://<board>:8080
 ```
 
 **Data.** Snow comes from [Open-Meteo](https://open-meteo.com) (free, no key, needs internet):
@@ -395,6 +404,24 @@ in `/etc/future-snow-finder/resorts.json`. A resort not in the list is looked up
 Open-Meteo's geocoding, and its card says so. Open-Meteo's free service is for non-commercial use
 and allows 10,000 calls a day per internet address; a refresh is about 155 calls. Settings:
 `/etc/default/future-snow-finder` (units, refresh, connector).
+
+**On a phone or computer.** The app also serves the same top 5, resort reports and ski guide as
+a web page at `http://<board>:8080` (the window shows the address), made for phones as well as
+desktops; tap a resort for its report. It is `web.py` (Python's own `http.server`, no extra
+packages) in the same process: the Ara240 answers one question at a time, so a question from a
+phone waits while the window's is answered, and each browser has its own conversation.
+The window's header shows a QR code for the address (tap it for a large one to scan across a room); `qr.py` draws it (a small QR encoder, no extra packages). `future-snow-finder --web` serves the page with no window (e.g. on a board without a display) and prints the QR code in the terminal.
+Settings: `SNOW_WEB=0` (off), `SNOW_WEB_PORT`, `SNOW_WEB_BIND=127.0.0.1` (this board only). The page
+has no password: anyone who can reach the board on the network can use it.
+
+**HTTPS.** The page is also at `https://<board>:8443` (the window shows this address). With no
+certificate of your own, the board makes a self-signed one (openssl, EC P-256, ten years) for its
+hostname and address in `/etc/future-snow-finder/tls/`, and makes it again when its address
+changes. Browsers warn about a self-signed certificate once ("Your connection is not private":
+Advanced, Proceed); to avoid that, give it a certificate your devices trust, e.g. from your
+company's CA: `SNOW_WEB_CERT=` and `SNOW_WEB_KEY=` (PEM files). `SNOW_WEB_HTTP=redirect` sends
+plain-HTTP visitors to HTTPS, `SNOW_WEB_HTTP=0` turns HTTP off, `SNOW_WEB_HTTPS=0` turns HTTPS off,
+`SNOW_WEB_HTTPS_PORT` changes its port. TLS 1.2 or later.
 
 **Is it open?** Ask "is Zermatt open?", "are the lifts running at Verbier?" or "which resorts are
 open in Europe?". Reports and the top 5 show a green **Open** (lifts running / total) or red

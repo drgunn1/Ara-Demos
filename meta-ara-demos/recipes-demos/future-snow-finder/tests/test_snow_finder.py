@@ -1,6 +1,7 @@
 """Tests for Snow Finder, on a PC: python3 -m unittest discover -s tests -v
 No board, model or internet needed (fake connector and fake Open-Meteo, see fakes.py)."""
 import json
+import os
 import unittest
 
 from fakes import NOW, FakeConnector, FakeOpenMeteo
@@ -336,3 +337,181 @@ class LiftStatusTest(unittest.TestCase):
         self.assertIn("No live lift report", reply)
         reply = a.ask("which resorts are open in europe?", Collector())
         self.assertIn("1 of the 2 resorts with a live lift report", reply)
+
+
+class WebTest(unittest.TestCase):
+    """The web page's server (web.py) on a free port, with the fake connector and data."""
+
+    def setUp(self):
+        import web
+        self.fake = FakeConnector("ready")
+        self.snow, _ = make_snow({ZERMATT: 30, WHISTLER: 10}, lifts=LiftStatusTest.LIFTS)
+        self.server = web.WebServer(self.snow, Connector(self.fake.url), lambda: "ready", port=0, bind="127.0.0.1",
+                                    https_port=None)
+        self.url = self.server.start()
+
+    def tearDown(self):
+        self.server.stop()
+        self.fake.close()
+
+    def get(self, path):
+        import urllib.request
+        with urllib.request.urlopen(self.url.rstrip("/") + path, timeout=20) as r:
+            return r.headers.get("Content-Type"), r.read().decode("utf-8")
+
+    def events(self, body):
+        out = []
+        for block in body.strip().split("\n\n"):
+            lines = dict(line.split(": ", 1) for line in block.split("\n") if ": " in line)
+            out.append((lines["event"], json.loads(lines["data"])["data"]))
+        return out
+
+    def test_page_and_data(self):
+        ctype, page = self.get("/")
+        self.assertIn("text/html", ctype)
+        self.assertIn("Snow Finder", page)
+        self.assertIn("svg", self.get("/logo.svg")[0])
+        top = json.loads(self.get("/api/top?region=europe&period=last_24h")[1])
+        self.assertEqual(top["rows"][0]["name"], "Zermatt")
+        self.assertEqual(top["rows"][0]["fmt"]["amount"], "24 cm")
+        self.assertEqual(top["rows"][0]["lifts"]["state"], "open")
+        self.assertIn("LiftRadar", top["credits"]["lifts"])
+        rep = json.loads(self.get("/api/report?resort=zermatt")[1])
+        self.assertEqual((rep["name"], rep["type"]), ("Zermatt", "report"))
+        self.assertEqual(rep["fmt"]["last_24h"], "24 cm")
+        state = json.loads(self.get("/api/state")[1])
+        self.assertEqual((state["model"], state["units"]), ("ready", "metric"))
+
+    def test_ask_streams(self):
+        self.fake.replies = ["Yes, Zermatt is open, with 30 cm of fresh snow."]
+        ctype, body = self.get("/api/ask?q=Is+Zermatt+open%3F&sid=t1")
+        self.assertIn("text/event-stream", ctype)
+        ev = self.events(body)
+        kinds = [k for k, _ in ev]
+        self.assertEqual(kinds[-1], "done")
+        card = next(d for k, d in ev if k == "card")
+        self.assertEqual((card["name"], card["lifts"]["state"], card["fmt"]["last_24h"]), ("Zermatt", "open", "24 cm"))
+        self.assertIn("Zermatt is open", ev[-1][1])
+        # each browser has its own conversation
+        self.assertIsNot(self.server.agent_for("t1"), self.server.agent_for("t2"))
+        self.assertEqual(len(self.server.agent_for("t1").history), 2)
+
+    def test_one_question_at_a_time(self):
+        import threading
+        import agent as agent_mod
+        agent_mod.MODEL_LOCK.acquire()            # the window is asking something
+        got = {}
+        t = threading.Thread(target=lambda: got.setdefault("b", self.get("/api/ask?q=Best+powder%3F&sid=t3")[1]))
+        t.start()
+        t.join(1.0)
+        self.assertTrue(t.is_alive())             # waits for the Ara240
+        agent_mod.MODEL_LOCK.release()
+        t.join(20)
+        ev = self.events(got["b"])
+        self.assertEqual(ev[0], ("status", "Waiting: the Ara240 is answering another question…"))
+        self.assertEqual(ev[-1][0], "done")
+
+    def test_bad_requests(self):
+        import urllib.error
+        for path in ("/nope", "/api/ask?q=", "/api/report?resort="):
+            with self.assertRaises(urllib.error.HTTPError):
+                self.get(path)
+
+
+class HttpsTest(unittest.TestCase):
+    """HTTPS with a self-signed certificate made by the board (needs the openssl command)."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        import web
+        if not shutil.which("openssl"):
+            self.skipTest("no openssl command")
+        self.web = web
+        self.tmp = tempfile.mkdtemp()
+        self.fake = FakeConnector("ready")
+        self.snow, _ = make_snow({ZERMATT: 30}, lifts=LiftStatusTest.LIFTS)
+        self.cert, self.key = web.self_signed(self.tmp, names=["127.0.0.1", "localhost"])
+        self.server = web.WebServer(self.snow, Connector(self.fake.url), lambda: "ready", port=0, https_port=0,
+                                    bind="127.0.0.1", cert=self.cert, key=self.key, http_mode="redirect")
+        self.url = self.server.start()
+
+    def tearDown(self):
+        self.server.stop()
+        self.fake.close()
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_https_and_redirect(self):
+        import http.client
+        import ssl
+        import urllib.request
+        self.assertTrue(self.url.startswith("https://127.0.0.1:"))
+        ctx = ssl.create_default_context(cafile=self.cert)        # checks the name and the signature
+        with urllib.request.urlopen(self.url + "api/top?region=europe", context=ctx, timeout=20) as r:
+            self.assertEqual(json.loads(r.read())["rows"][0]["name"], "Zermatt")
+        with urllib.request.urlopen(self.url + "api/ask?q=Is+Zermatt+open%3F&sid=s", context=ctx, timeout=20) as r:
+            self.assertIn("event: done", r.read().decode())
+        # plain HTTP sends the browser to HTTPS
+        c = http.client.HTTPConnection("127.0.0.1", self.server.httpd.server_address[1], timeout=10)
+        c.request("GET", "/api/state", headers={"Host": "127.0.0.1:8080"})
+        r = c.getresponse()
+        self.assertEqual(r.status, 301)
+        self.assertEqual(r.getheader("Location"), self.url + "api/state")
+        # an untrusting client is refused without hurting the server
+        with self.assertRaises(Exception):
+            urllib.request.urlopen(self.url, context=ssl.create_default_context(), timeout=10)
+        with urllib.request.urlopen(self.url, context=ctx, timeout=20) as r:
+            self.assertEqual(r.status, 200)
+
+    def test_certificate_is_kept_until_the_address_changes(self):
+        again = self.web.self_signed(self.tmp, names=["127.0.0.1", "localhost"])
+        self.assertEqual(again, (self.cert, self.key))
+        before = os.path.getmtime(self.cert)
+        import time
+        time.sleep(1.1)
+        self.web.self_signed(self.tmp, names=["10.0.0.9", "127.0.0.1", "localhost"])
+        self.assertGreater(os.path.getmtime(self.cert), before)
+        self.assertEqual(os.stat(self.key).st_mode & 0o777, 0o600)
+
+
+class QrTest(unittest.TestCase):
+    """qr.py: the symbol's structure here; decoding with OpenCV too where it is installed."""
+
+    URLS = ["https://192.168.1.105:8443/", "http://10.0.0.7:8080/", "https://imx95-frdm-pro-iwxxx-matter:8443/",
+            "https://[fe80::1]:8443/", "A", "x" * 200]
+
+    def test_structure(self):
+        import qr
+        m = qr.encode("https://192.168.1.105:8443/")
+        self.assertEqual(len(m), 29)                              # version 3 at level M
+        self.assertTrue(all(len(r) == 29 for r in m))
+        finder = [[max(abs(x - 3), abs(y - 3)) not in (2, 4) for x in range(7)] for y in range(7)]
+        for ox, oy in ((0, 0), (22, 0), (0, 22)):                 # the three finder patterns
+            self.assertEqual([row[ox:ox + 7] for row in m[oy:oy + 7]], finder)
+        self.assertEqual([m[6][x] for x in range(8, 21)], [x % 2 == 0 for x in range(8, 21)])   # timing
+        self.assertTrue(m[29 - 8][8])                             # the dark module
+        self.assertEqual(qr.encode("https://192.168.1.105:8443/"), m)
+        self.assertEqual(len(qr.encode("x" * 200)), 57)           # version 10
+        with self.assertRaises(ValueError):
+            qr.encode("x" * 400)
+        self.assertIn("█", qr.to_text(m))
+
+    def test_decodes(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("no OpenCV to decode with")
+        import qr
+        det = cv2.QRCodeDetectorAruco()
+        for ecl in "LMQH":
+            for text in self.URLS:
+                try:
+                    m = qr.encode(text, ecl)
+                except ValueError:
+                    continue
+                img = np.pad(np.array([[0 if v else 255 for v in row] for row in m], np.uint8), 4,
+                             constant_values=255)
+                img = cv2.resize(img, None, fx=8, fy=8, interpolation=cv2.INTER_NEAREST)
+                self.assertEqual(det.detectAndDecode(img)[0], text, (ecl, text))

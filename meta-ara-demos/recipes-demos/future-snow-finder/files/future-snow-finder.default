@@ -20,3 +20,18 @@
 # 1: also use status.live (North America, Japan, Australia and more). Its terms allow personal
 # and non-commercial use only: a company demo needs a licence first (https://status.live/terms).
 #SNOW_STATUSLIVE=0
+# The same snow board and ski guide in a web browser, for phones and computers on this network:
+# http://<this board>:8080 (the window shows the address). 0: no web page. SNOW_WEB_BIND=127.0.0.1:
+# this board only. The page has no password: anyone who can reach the board can use it.
+#SNOW_WEB=1
+#SNOW_WEB_PORT=8080
+#SNOW_WEB_BIND=0.0.0.0
+# HTTPS: https://<this board>:8443 as well (0: off). With no certificate of your own, the board makes
+# a self-signed one for its name and address in /etc/future-snow-finder/tls (made again when the
+# address changes); browsers warn about it once. A certificate your devices trust instead (PEM files):
+#SNOW_WEB_HTTPS=1
+#SNOW_WEB_HTTPS_PORT=8443
+#SNOW_WEB_CERT=/etc/future-snow-finder/tls/my-board.crt
+#SNOW_WEB_KEY=/etc/future-snow-finder/tls/my-board.key
+# Plain HTTP on SNOW_WEB_PORT: 1 (also), redirect (send visitors to HTTPS) or 0 (off)
+#SNOW_WEB_HTTP=1

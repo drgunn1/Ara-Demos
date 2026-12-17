@@ -19,6 +19,7 @@ SNOW_ROUTER=0 sends everything to the model; SNOW_COMMENT=0 skips the model's ve
 import json
 import os
 import re
+import threading
 
 from llm_client import MAX_PROMPT_TOKENS, LLMError
 from snow import PERIODS, REGIONS, SnowData, SnowError
@@ -306,6 +307,10 @@ def text_tool_calls(text):
 
 
 # ---------------------------------------------------------------------------------- agent
+# The Ara240 answers one question at a time: the window and every web page take turns.
+MODEL_LOCK = threading.Lock()
+
+
 class Agent:
     def __init__(self, snow, llm, llm_ready=lambda: True):
         self.snow = snow
@@ -371,6 +376,9 @@ class Agent:
         self._stop = False
         text = text.strip()
         results, reply = [], ""
+        if not MODEL_LOCK.acquire(blocking=False):
+            emit("status", "Waiting: the Ara240 is answering another question…")
+            MODEL_LOCK.acquire()
         try:
             reply = self._answer(text, emit, results)
         except LLMError as e:
@@ -382,6 +390,8 @@ class Agent:
                 "The AI model didn't answer this time. You can still tap Report on a resort, or ask me "
                 "where the best snow is, or about a resort by name.")
             emit("text", reply)
+        finally:
+            MODEL_LOCK.release()
         self.history += [{"role": "user", "content": text},
                          {"role": "assistant", "content": reply or "(done)"}]
         del self.history[:-8]

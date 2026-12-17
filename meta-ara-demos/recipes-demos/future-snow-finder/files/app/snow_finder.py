@@ -92,6 +92,8 @@ def main():
     ap.add_argument("--top", nargs="?", const="world", metavar="REGION",
                     help=f"print the top 5 and exit; REGION: {', '.join(REGIONS)}")
     ap.add_argument("--forecast", action="store_true", help="with --top: snow in the next 48 h instead")
+    ap.add_argument("--web", action="store_true",
+                    help="only the web page (no window): http://<this board>:SNOW_WEB_PORT (8080)")
     ap.add_argument("--screenshot", help="save the window to this PNG after --shot-after seconds, then exit")
     ap.add_argument("--shot-after", type=float, default=10.0)
     a = ap.parse_args()
@@ -110,6 +112,23 @@ def main():
         return 0
 
     conn = Connector()
+    if a.web:
+        import web
+        server = web.WebServer(snow, conn, web.ModelWatch(conn))
+        if not server.start():
+            return 1
+        import qr
+        print(qr.to_text(qr.encode(server.url())), flush=True)
+        print(f"[snow] ready: web page only at {server.url()} (scan the code above); Ctrl+C to stop", flush=True)
+        try:
+            while True:
+                try:
+                    snow.fresh()
+                except SnowError as e:
+                    print(f"[snow] refresh failed: {e}", flush=True)
+                time.sleep(300)
+        except KeyboardInterrupt:
+            return 0
     agent = Agent(snow, conn)
     if a.cli or a.ask:
         return cli(agent, conn, snow, a.ask)

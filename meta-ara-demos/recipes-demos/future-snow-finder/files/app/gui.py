@@ -13,7 +13,7 @@ import datetime as dt
 import time
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QShortcut
 from PySide6.QtSvgWidgets import QSvgWidget
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton,
@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
 
 from llm_client import LLM_DIR, MODEL_REPO
 from snow import PERIODS, REFRESH_S, REGIONS, SnowError
+import qr
+import web
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGO = os.path.join(HERE, "assets", "future_electronics_logo.svg")
@@ -200,6 +202,71 @@ def lift_badge(lifts, long=False):
         return ""
     usual = "usually open" if lifts.get("usually_open") else "usually closed"
     return f"<span style='color:{GREY}; font-weight:800'>● No live lift report</span><span style='color:{GREY}'> · {usual} now</span>"
+
+
+class QrCode(QWidget):
+    """A QR code (qr.py), drawn with whole pixels per module so phones scan it easily; dark on
+    white with a quiet zone. on_click: called when it is tapped."""
+
+    def __init__(self, text, size, quiet=2, on_click=None):
+        super().__init__()
+        self.modules = qr.encode(text)
+        self.quiet, self.on_click = quiet, on_click
+        n = len(self.modules) + 2 * quiet
+        self.px = max(2, size // n)
+        self.setFixedSize(n * self.px, n * self.px)
+        self.setToolTip(text)
+        if on_click:
+            self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, event):  # noqa: N802 - Qt's name
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("white"))
+        black = QColor("black")
+        for y, row in enumerate(self.modules):
+            for x, dark in enumerate(row):
+                if dark:
+                    p.fillRect((x + self.quiet) * self.px, (y + self.quiet) * self.px, self.px, self.px, black)
+        p.end()
+
+    def mousePressEvent(self, event):  # noqa: N802 - Qt's name
+        if self.on_click:
+            self.on_click()
+
+
+class QrOverlay(QFrame):
+    """The web page's QR code, large, over the whole window (tap anywhere to close)."""
+
+    def __init__(self, parent, url):
+        super().__init__(parent)
+        self.setObjectName("overlay")
+        self.setStyleSheet("#overlay { background: rgba(8, 14, 18, 235); }")
+        v = QVBoxLayout(self)
+        v.setSpacing(18)
+        v.addStretch(1)
+        title = _label("📱 Snow Finder on your phone", "title", wrap=False)
+        title.setAlignment(Qt.AlignCenter)
+        v.addWidget(title)
+        box = QHBoxLayout()
+        box.addStretch(1)
+        box.addWidget(QrCode(url, 560, quiet=4, on_click=self.hide))
+        box.addStretch(1)
+        v.addLayout(box)
+        for text, kind in ((url, "cardtitle"), ("Scan with your phone's camera, on the same network as this board. "
+                                                 "Tap anywhere to close.", "subtitle")):
+            lab = _label(text, kind, wrap=False)
+            lab.setAlignment(Qt.AlignCenter)
+            v.addWidget(lab)
+        v.addStretch(1)
+        self.hide()
+
+    def open(self):
+        self.setGeometry(self.parentWidget().rect())
+        self.raise_()
+        self.show()
+
+    def mousePressEvent(self, event):  # noqa: N802 - Qt's name
+        self.hide()
 
 
 class Card(QFrame):
@@ -381,6 +448,11 @@ class SnowWindow(QWidget):
         self.bridge.scanned.connect(self._on_scanned)
         self.bridge.llm.connect(self._on_llm)
         agent.llm_ready = lambda: self.llm_state == "ready"
+        # the same snow board and ski guide in a web browser, for phones and computers (web.py)
+        self.web_url = None
+        if web.ENABLED:
+            self.web = web.WebServer(snow, connector, lambda: self.llm_state)
+            self.web_url = self.web.start()
 
         self.setObjectName("root")
         self.setWindowTitle("Snow Finder")
@@ -397,7 +469,7 @@ class SnowWindow(QWidget):
         root.addLayout(body, 1)
 
         QShortcut(QKeySequence("Ctrl+Q"), self, self.close)
-        QShortcut(QKeySequence("Escape"), self, self.close)
+        QShortcut(QKeySequence("Escape"), self, self._escape)
         self.welcome()
         threading.Thread(target=self._watch_llm, daemon=True).start()
         self.timer = QTimer(self)
@@ -410,6 +482,13 @@ class SnowWindow(QWidget):
         else:
             self.showFullScreen()
         print("[snow] ready: window shown", flush=True)
+
+    def _escape(self):
+        overlay = getattr(self, "qr_overlay", None)
+        if overlay and overlay.isVisible():
+            overlay.hide()
+        else:
+            self.close()
 
     # -- layout ---------------------------------------------------------------------------
     def _header(self):
@@ -426,10 +505,31 @@ class SnowWindow(QWidget):
         titles.addWidget(_label(f"Where's the best fresh snow? Live conditions at {len(self.snow.resorts)} ski "
                                 "resorts, and an AI ski guide running right here on the NXP Ara240.", "subtitle"))
         lay.addLayout(titles, 1)
+        right = QVBoxLayout()
+        right.setSpacing(4)
+        pills = QHBoxLayout()
+        pills.setSpacing(18)
         self.pill = _label("", "pill", wrap=False)
-        lay.addWidget(self.pill, 0, Qt.AlignVCenter)
+        pills.addWidget(self.pill, 0, Qt.AlignVCenter)
         self.rate = _label("", "small", wrap=False)
-        lay.addWidget(self.rate, 0, Qt.AlignVCenter)
+        pills.addWidget(self.rate, 0, Qt.AlignVCenter)
+        right.addLayout(pills)
+        if self.web_url:   # where to open the same page on a phone or computer
+            web_lab = QLabel(f"📱 On your phone: <b style='color:{ICE}'>{self.web_url}</b> · scan the code →")
+            web_lab.setTextFormat(Qt.RichText)
+            web_lab.setObjectName("small")
+            right.addWidget(web_lab)
+        lay.addLayout(right)
+        if self.web_url:
+            try:
+                code = QrCode(self.web_url, 100, on_click=lambda: self.qr_overlay.open())
+            except ValueError as e:      # far too long an address for a QR code
+                print(f"[gui] no QR code: {e}", flush=True)
+            else:
+                code.setToolTip("Tap to make it bigger")
+                lay.addWidget(code, 0, Qt.AlignVCenter)
+                lay.setContentsMargins(16, 4, 16, 4)      # room for the code without a taller header
+                self.qr_overlay = QrOverlay(self, self.web_url)
         lay.addWidget(_button("✕", self.close, "close"), 0, Qt.AlignTop)
         self._on_llm("down", None)
         return h

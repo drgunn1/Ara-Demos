@@ -34,6 +34,8 @@ w = gui.SnowWindow(Agent(snow, conn), snow, conn, windowed=True)
 w.resize(1920, 1080)
 QTimer.singleShot(3000, lambda: w.send(os.environ.get("PREVIEW_Q1", "Where's the best powder right now?")))
 QTimer.singleShot(5500, lambda: w.send(os.environ.get("PREVIEW_Q2", "How are conditions at Whistler?")))
+if os.environ.get("PREVIEW_QR") == "1":
+    QTimer.singleShot(8000, lambda: getattr(w, "qr_overlay", None) and w.qr_overlay.open())
 if shot:
     QTimer.singleShot(9000, lambda: (w.grab().save(shot), print("saved", shot), app.quit()))
 app.exec()

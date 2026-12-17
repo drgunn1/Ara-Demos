@@ -93,11 +93,18 @@ SYSTEMD_AUTO_ENABLE:${PN}-capture = "disable"
 # pinned in uv.lock, on uv's own CPython 3.13.9) are not built here: bacnet-demo-setup
 # installs them on the board with uv, like NXP's eiq-aaf-connector install.sh does for
 # the connector. So the image needs no python3 packages for this demo.
+# e2fsprogs-resize2fs and the util-linux tools: bacnet-demo-setup grows the root partition
 RDEPENDS:${PN} = " \
     bash \
     curl \
     eiq-aaf-connector \
     imx-nxp-ara2 \
+    e2fsprogs-resize2fs \
+    util-linux-findmnt \
+    util-linux-mountpoint \
+    util-linux-partx \
+    util-linux-resizepart \
+    util-linux-sfdisk \
 "
 RDEPENDS:${PN}-capture = "${PN} wireshark"
 RRECOMMENDS:${PN} = "${PN}-capture"

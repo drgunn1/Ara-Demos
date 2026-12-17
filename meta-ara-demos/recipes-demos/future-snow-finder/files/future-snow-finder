@@ -5,8 +5,9 @@
 #   future-snow-finder --windowed   in a window
 #   future-snow-finder --cli        text chat in this terminal (e.g. over SSH)
 #   future-snow-finder --top        print the top 5 for fresh snow and exit
+#   future-snow-finder --web        only the web page (no window), at http://<this board>:8080
 case " $* " in
-    *" --cli "*|*" --ask "*|*" --top"*|*" -h "*|*" --help "*) ;;
+    *" --cli "*|*" --ask "*|*" --top"*|*" --web "*|*" -h "*|*" --help "*) ;;
     *) export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/0} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0} \
               QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-wayland} ;;
 esac

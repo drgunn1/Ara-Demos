@@ -2,7 +2,8 @@ Snow Finder - i.MX95 + NXP Ara240 AI agent demo
 ===============================================
 
 Application (package future-snow-finder)
-   snow_finder.py, agent.py, gui.py, snow.py, lifts.py, llm_client.py, resorts.json,
+   snow_finder.py, agent.py, gui.py, web.py, web/index.html, qr.py, snow.py, lifts.py,
+   llm_client.py, resorts.json,
    the future-snow-finder launcher, its systemd unit, default settings and
    its Demo Agent manifest.
    Proprietary. All rights reserved by the owner of this layer.

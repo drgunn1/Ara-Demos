@@ -7,10 +7,10 @@ Also listed in the Demo Agent (/usr/share/ara-demos/demos.d), which can start it
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r1"
+PR = "r4"
 
 LICENSE = "Proprietary"
-LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=2468473a92025b23945b42ac64ca5614"
+LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=578ef6865ae9a49a070dd7036cde8a52"
 
 SRC_URI = " \
     file://app \
@@ -30,11 +30,12 @@ do_configure[noexec] = "1"
 do_compile[noexec] = "1"
 
 do_install() {
-    install -d ${D}${APPDIR}/assets
-    for f in snow_finder.py agent.py gui.py snow.py lifts.py llm_client.py resorts.json; do
+    install -d ${D}${APPDIR}/assets ${D}${APPDIR}/web
+    for f in snow_finder.py agent.py gui.py web.py qr.py snow.py lifts.py llm_client.py resorts.json; do
         install -m 0644 ${S}/app/$f ${D}${APPDIR}/
     done
     install -m 0644 ${S}/app/assets/future_electronics_logo.svg ${D}${APPDIR}/assets/
+    install -m 0644 ${S}/app/web/index.html ${D}${APPDIR}/web/
 
     # the Demo Agent's manifest for it (the agent lists and starts the demos it finds there)
     install -d ${D}${datadir}/ara-demos/demos.d
@@ -73,6 +74,7 @@ RDEPENDS:${PN} = " \
     ca-certificates \
     eiq-aaf-connector \
     imx-nxp-ara2 \
+    openssl-bin \
     python3-modules \
     python3-pyside6 \
     qtbase \

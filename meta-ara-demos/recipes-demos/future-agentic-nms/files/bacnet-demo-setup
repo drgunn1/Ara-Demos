@@ -1,6 +1,9 @@
 #!/bin/sh
 # One-time setup of the Future/NXP Agentic AI Network Monitoring demo; does only what is
 # missing:
+#   0. room for it: grows the root partition and filesystem to use the whole disk (a freshly
+#      flashed image is too small for the LLM and the Python environments). Run this before
+#      the eIQ AAF Connector's install.sh, whose environment needs the space too.
 #   1. the LLM the agent uses (Qwen2.5-7B-Instruct for the Ara240, about 10.5 GB), downloaded
 #      with NXP's ara2-fetch-models into /usr/share/llm/Qwen2.5-7B-Instruct
 #   2. the demo's Python environment (.venv), created from its uv.lock
@@ -22,6 +25,80 @@ CONNECTOR_INSTALL=/usr/share/eiq/aaf-connector/install.sh
 
 FORCE=0
 [ "$1" = "--force" ] && FORCE=1
+
+# --- 0. Room for the LLM: grow the root partition -----------------------------------------
+# A freshly flashed image has a root partition just big enough for its files, so the
+# 10.5 GB model and the Python environments do not fit. If the root filesystem is the last
+# partition on its disk and there is unused space after it (an image written to a bigger
+# SD card or eMMC), grow the partition to the end of the disk and the ext4 filesystem with
+# it. Both are done while the system runs; nothing is formatted or moved.
+# Set GROW_ROOT=0 to skip this step.
+grow_root() {
+    [ "${GROW_ROOT:-1}" = 0 ] && return 0
+    mnt=${GROW_ROOT_MOUNT:-/}      # for testing on another mount
+    majmin=$(mountpoint -d "$mnt" 2>/dev/null) || { echo "Root: cannot find the root device."; return 0; }
+    part_sys=$(readlink -f "/sys/dev/block/$majmin")
+    part=$(basename "$part_sys")
+    disk=$(basename "$(dirname "$part_sys")")
+    if [ ! -f "$part_sys/partition" ] || [ ! -b "/dev/$disk" ]; then
+        echo "Root: /dev/$part is not a partition of a disk; not resizing."
+        return 0
+    fi
+    fstype=$(findmnt -n -o FSTYPE "$mnt")
+    if [ "$fstype" != ext4 ]; then
+        echo "Root: filesystem is $fstype, not ext4; not resizing."
+        return 0
+    fi
+    partnum=$(cat "$part_sys/partition")
+    start=$(cat "$part_sys/start")
+    size=$(cat "$part_sys/size")
+    disk_size=$(cat "/sys/block/$disk/size")       # 512-byte sectors
+    end=$((start + size))
+    # Root must be the last partition: no other partition may start after it
+    for p in /sys/block/"$disk"/"$disk"*; do
+        [ -f "$p/start" ] && [ "$(cat "$p/start")" -gt "$start" ] && {
+            echo "Root: /dev/$part is not the last partition on /dev/$disk; not resizing."
+            return 0
+        }
+    done
+    # Leave 1 MiB at the end for the backup GPT; resize only for at least 1 GiB more
+    free=$((disk_size - end - 2048))
+    if [ "$free" -lt $((1024 * 1024 * 2)) ]; then
+        # The filesystem may still be smaller, e.g. when the partition was grown but the
+        # kernel only saw it after a reboot: resize2fs does nothing if it already fits
+        resize2fs "/dev/$part" >/dev/null 2>&1
+        echo "Root: /dev/$part already fills /dev/$disk ($(df -h "$mnt" | awk 'NR==2 {print $2}'))."
+        return 0
+    fi
+    echo "Root: growing /dev/$part by $((free / 2 / 1024 / 1024)) GiB to the end of /dev/$disk..."
+    label=$(sfdisk --dump "/dev/$disk" 2>/dev/null | awk '/^label:/ {print $2}')
+    if [ "$label" = gpt ]; then
+        # An image written to a bigger disk has its backup GPT where the image ended;
+        # move it to the end of the disk first
+        sfdisk --relocate gpt-bak-std "/dev/$disk" >/dev/null 2>&1
+    fi
+    # ", +" keeps the start and gives the partition all the space up to the end
+    if ! echo ", +" | sfdisk --no-reread --no-tell-kernel -q -N "$partnum" "/dev/$disk" >/dev/null 2>&1; then
+        echo "Root: changing the partition table failed; the disk is unchanged." >&2
+        return 1
+    fi
+    # Tell the kernel the new size (works while the partition is mounted)
+    new_size=$(sfdisk -l -o Device,Sectors "/dev/$disk" 2>/dev/null |
+        awk -v d="/dev/$part" '$1 == d {print $2}')
+    if ! partx -u -n "$partnum" "/dev/$disk" 2>/dev/null &&
+       ! resizepart "/dev/$disk" "$partnum" "$new_size" 2>/dev/null; then
+        echo "Root: the partition is bigger now, but the kernel only sees it after a reboot." >&2
+        echo "      Reboot and run bacnet-demo-setup again to grow the filesystem." >&2
+        return 1
+    fi
+    if ! resize2fs "/dev/$part" >/dev/null 2>&1; then
+        echo "Root: growing the filesystem failed; try: resize2fs /dev/$part" >&2
+        return 1
+    fi
+    echo "Root: done, $(df -h "$mnt" | awk 'NR==2 {print $2 " in all, " $4 " free"}')."
+}
+
+grow_root || exit 1
 
 # --- 1. The LLM --------------------------------------------------------------------------
 # Hugging Face moves each file into place only once it is fully downloaded, so model.dvm
