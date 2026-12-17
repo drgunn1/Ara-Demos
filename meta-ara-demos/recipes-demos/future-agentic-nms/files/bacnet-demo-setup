@@ -142,12 +142,28 @@ else
     cd "$APPDIR" || exit 1
     [ "$FORCE" = 1 ] && rm -rf .venv
     echo "Python: creating $APPDIR/.venv from uv.lock (needs internet; can take several minutes)..."
+    # uv redraws its progress bars many times a second and lists every package, which slows
+    # the install down a lot on a serial console. Its output goes to a log file instead, and
+    # a line is printed every minute to show it is still working.
     # --frozen: install exactly what uv.lock pins, never re-resolve
-    if ! uv sync --frozen --no-dev; then
-        echo "Python: setup failed; check the network connection and run bacnet-demo-setup again." >&2
+    log=${UV_LOG:-/var/log/bacnet-demo-setup-uv.log}
+    echo "        (uv's output goes to $log)"
+    uv sync --frozen --no-dev --no-progress --color never >"$log" 2>&1 &
+    uv_pid=$!
+    secs=0
+    while kill -0 "$uv_pid" 2>/dev/null; do
+        sleep 2
+        secs=$((secs + 2))
+        [ $((secs % 60)) = 0 ] && echo "Python: still installing ($((secs / 60)) min)..."
+    done
+    if ! wait "$uv_pid"; then
+        echo "Python: setup failed; the last lines of $log:" >&2
+        tail -n 15 "$log" >&2
+        echo "Check the network connection and run bacnet-demo-setup again." >&2
         rm -rf .venv
         exit 1
     fi
+    echo "Python: $(grep -E '^(Installed|Audited) ' "$log" | tail -n 1 | sed 's/ in .*//'), done."
 fi
 
 if ! systemctl cat eiq-aaf-connector.service >/dev/null 2>&1; then
