@@ -375,8 +375,8 @@ in the repository's `tests/future-demo-agent`, since the build doesn't use them:
 and a manifest in `/usr/share/ara-demos/demos.d`, so the Demo Agent lists it and starts it
 ("run Snow Finder", "start the ski demo").
 
-* **Left:** the five ski resorts with the most new snow in the last 24 hours (or forecast for the
-  next 48), for the world, North America, Europe, Asia or the Southern Hemisphere. Only resorts in
+* **Left:** the five ski resorts with the most new snow in the last 24 hours, or the most snow
+  forecast for the next 24 hours, 48 hours or 5 days, for the world, North America, Europe, Asia or the Southern Hemisphere. Only resorts in
   their usual ski season are ranked (glaciers such as Zermatt and Hintertux all year). It is
   refreshed every hour (`SNOW_REFRESH_MIN`); **Report** asks the agent about that resort.
 * **Right:** the agent, Qwen2.5-7B-Instruct on the Ara240 through the eIQ AAF Connector (the same
@@ -384,6 +384,12 @@ and a manifest in `/usr/share/ara-demos/demos.d`, so the Demo Agent lists it and
   "Whistler or Vail?", "best snow in Japan?", "where will it snow next?". The report card shows
   fresh snow (24 h / 72 h / 7 days), snow depth, the weather now at the base and summit, freezing
   level and the next four days; the model adds a one- or two-sentence verdict.
+
+Questions about the future rank by the forecast, not the snow that already fell: "where should I
+ski tomorrow?" (or tonight) uses the next 24 hours, "this week" or "the next few days" the next 5
+days, "this weekend" the next 5 days from Monday to Thursday, the next 48 hours on Friday and
+Saturday and the next 24 on Sunday, and other future questions ("where will it snow next?") the
+next 48 hours. Reports also give the snow forecast for the next 24 hours, 48 hours and 5 days.
 
 As in the Demo Agent, clear questions are routed to a tool without asking the model, and numbers
 are shown from the data, never from the model's text (at about 4 tokens/s the model only writes the
@@ -393,6 +399,7 @@ verdict). Without the model, the board and the reports still work.
 future-snow-finder                  # full screen on the Weston display
 future-snow-finder --windowed       # in a window
 future-snow-finder --top europe     # the top 5 in a terminal (no model needed)
+future-snow-finder --top --period next_5d   # ... by snow forecast for the next 5 days
 future-snow-finder --cli            # chat in a terminal, e.g. over SSH
 future-snow-finder --web            # only the web page, http://<board>:8080
 ```

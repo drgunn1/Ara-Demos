@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from llm_client import LLM_DIR, MODEL_REPO
-from snow import PERIODS, REFRESH_S, REGIONS, SnowError
+from snow import PERIODS, REFRESH_S, REGIONS, SnowError, period_title
 import qr
 import web
 
@@ -85,9 +85,10 @@ LLM_PILLS = {
 }
 REGION_BUTTONS = [("world", "World"), ("north_america", "North America"), ("europe", "Europe"),
                   ("asia", "Asia"), ("southern", "Southern Hem.")]
-PERIOD_BUTTONS = [("last_24h", "Last 24 h"), ("next_48h", "Next 48 h")]
-QUESTIONS = ["Best powder right now?", "Best snow in Europe?",
-             "Where will it snow next?", "Conditions at Whistler?"]
+PERIOD_BUTTONS = [("last_24h", "Last 24 h"), ("next_24h", "Next 24 h"), ("next_48h", "Next 48 h"),
+                  ("next_5d", "Next 5 days")]
+QUESTIONS = ["Best powder right now?", "Where to ski tomorrow?",
+             "Where to ski this weekend?", "Conditions at Whistler?"]
 
 
 def _label(text, name=None, wrap=True, rich=False):
@@ -401,10 +402,8 @@ class Leaderboard(QFrame):
 
     def render(self):
         u = self.snow.units
-        what = "Most new snow in the last 24 hours" if self.period == "last_24h" else \
-            "Most snow forecast for the next 48 hours"
         self.title.setText("Top 5 for fresh snow" if self.period == "last_24h" else "Top 5 for snow on the way")
-        self.sub.setText(f"{what} in {REGIONS[self.region]}, at resorts in their ski season.")
+        self.sub.setText(f"{period_title(self.period)} in {REGIONS[self.region]}, at resorts in their ski season.")
         rows = self.snow.top(self.region, self.period, 5) if self.snow.rows else []
         best = max([r[self.period] or 0 for r in rows] + [0])
         for i, w in enumerate(self.rows):
@@ -697,7 +696,7 @@ class SnowWindow(QWidget):
 
     def _top_card(self, v, c):
         u = self.snow.units
-        v.addWidget(_label(f"Most new snow {PERIODS[c['period']]}: {REGIONS[c['region']]}"
+        v.addWidget(_label(f"{period_title(c['period'])}: {REGIONS[c['region']]}"
                            + (", open resorts" if c.get("open_only") else ""), "cardtitle"))
         for i, r in enumerate(c["rows"], 1):
             row = QHBoxLayout()

@@ -19,12 +19,12 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from agent import Agent  # noqa: E402
 from llm_client import Connector  # noqa: E402
-from snow import PERIODS, REGIONS, SnowData, SnowError  # noqa: E402
+from snow import PERIODS, REGIONS, SnowData, SnowError, period_title  # noqa: E402
 
 
 def print_top(snow, rows, region, period):
     u = snow.units
-    print(f"Most new snow {PERIODS[period]} in {REGIONS[region]}:")
+    print(f"{period_title(period)} in {REGIONS[region]}:")
     for i, r in enumerate(rows, 1):
         lift = (r.get('lifts') or {}).get('state')
         lift = lift if lift in ('open', 'closed') else ''
@@ -92,6 +92,7 @@ def main():
     ap.add_argument("--top", nargs="?", const="world", metavar="REGION",
                     help=f"print the top 5 and exit; REGION: {', '.join(REGIONS)}")
     ap.add_argument("--forecast", action="store_true", help="with --top: snow in the next 48 h instead")
+    ap.add_argument("--period", choices=list(PERIODS), help="with --top: the snow window to rank by")
     ap.add_argument("--web", action="store_true",
                     help="only the web page (no window): http://<this board>:SNOW_WEB_PORT (8080)")
     ap.add_argument("--screenshot", help="save the window to this PNG after --shot-after seconds, then exit")
@@ -107,7 +108,7 @@ def main():
         except SnowError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
-        period = "next_48h" if a.forecast else "last_24h"
+        period = a.period or ("next_48h" if a.forecast else "last_24h")
         print_top(snow, snow.top(a.top, period), a.top, period)
         return 0
 

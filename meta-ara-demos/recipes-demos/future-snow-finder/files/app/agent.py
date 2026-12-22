@@ -20,9 +20,10 @@ import json
 import os
 import re
 import threading
+import time
 
 from llm_client import MAX_PROMPT_TOKENS, LLMError
-from snow import PERIODS, REGIONS, SnowData, SnowError
+from snow import PERIOD_HOURS, PERIODS, REGIONS, SnowData, SnowError, period_title
 
 TOOL_NAMES = ("top_resorts", "resort_report")
 TOOL_ARGS = ("region", "period", "resort", "open_only", "focus")
@@ -61,7 +62,9 @@ class Tools:
             _fn("top_resorts", "The ski resorts with the most new snow, to decide where to go skiing.",
                 {"region": {"type": "string", "enum": list(REGIONS), "description": "default world"},
                  "period": {"type": "string", "enum": list(PERIODS),
-                            "description": "last_24h: fresh snow (default); next_48h: snow forecast"},
+                            "description": "last_24h: snow that fell (today, now; default); next_24h: "
+                                           "forecast for tomorrow or tonight; next_48h: the next two days; "
+                                           "next_5d: this weekend, this week, the next few days"},
                  "open_only": {"type": "boolean", "description": "true: only resorts that are open now"}}),
             _fn("resort_report", "Latest snow conditions, whether it is open (lifts running) and the "
                                  "forecast at one ski resort.",
@@ -103,11 +106,12 @@ class Tools:
         elif not rows:
             lead = f"No resort in {where} is in its ski season right now."
         elif (rows[0][period] or 0) < 0.5:
-            lead = (f"No real new snow at the resorts open in {where} {PERIODS[period]}. "
+            what = "new snow" if PERIOD_HOURS[period] < 0 else "snow forecast"
+            lead = (f"No real {what} at the resorts open in {where} {PERIODS[period]}. "
                     f"The deepest snowpack is at {rows[0]['name']}.")
         else:
             rest = [f"{r['name']} ({u.snow(r[period])})" for r in rows[1:3]]
-            lead = (f"Most new snow {PERIODS[period]} in {where}: {rows[0]['name']}, "
+            lead = (f"{period_title(period)} in {where}: {rows[0]['name']}, "
                     f"{u.snow(rows[0][period])}" + (", then " + " and ".join(rest) if rest else "") + ".")
         if open_only and live and rows:
             lead = f"{n_open} of the {len(live)} resorts with a live lift report in {where} are open. " + lead
@@ -141,6 +145,31 @@ _TOP = re.compile(r"\b(best|top|most|where|which|powder|pow|fresh(est)?|deepest|
                   r"good snow|great snow)\b")
 _FUTURE = re.compile(r"\b(next|coming|tomorrow|weekend|forecast|will|going to|upcoming|later|this week|"
                      r"48)\b")
+# which forecast window a question means (the first that matches); otherwise 48 hours
+_WHEN = [
+    ("weekend", re.compile(r"\bweekend\b")),
+    ("next_5d", re.compile(r"\b(this week|next week|week ahead|(next|coming) (few|several|couple of) days|"
+                           r"coming days|(5|five)[ -]days?|5-day|later this week|(next|coming) \d+ days)\b")),
+    ("next_24h", re.compile(r"\b(tomorrow|tmrw|tonight|overnight|next 24|24 hours from now|in the morning)\b")),
+    ("next_48h", re.compile(r"\b(next 48|48 hours|two days|2 days|day after tomorrow|next couple)\b")),
+]
+_SKI = re.compile(r"\b(ski|skiing|skis|snowboard\w*|ride|riding|slopes?)\b")
+
+
+def period_in(text, now=None):
+    """The snow window a question is about: last_24h (fell already) unless it asks about the future.
+    "This weekend" depends on the day (now: a time.time(), this board's local time): from Monday to
+    Thursday the next 5 days reach it; on Friday and Saturday the next 48 hours; on Sunday, the
+    next 24."""
+    t = text.lower()
+    for key, rx in _WHEN:
+        if rx.search(t):
+            if key == "weekend":
+                day = time.localtime(now).tm_wday              # Monday is 0
+                return "next_24h" if day == 6 else "next_48h" if day >= 4 else "next_5d"
+            return key
+    return "next_48h" if _FUTURE.search(t) else "last_24h"
+
 _REPORT = re.compile(r"\b(conditions?|report|how('?s| is| are| does| about)|snow (at|in|on)|like at|"
                      r"depth|base|what about|tell me about|status|open)\b")
 # is it open? (lifts running): "is Whistler open?", "are the lifts running at Vail?", "which resorts are open?"
@@ -201,14 +230,15 @@ def route(text, snow):
         return [("resort_report", dict({"resort": r["name"]}, **({"focus": "open"} if is_open else {})))
                 for r in named]
     region = region_in(t)
-    if _TOP.search(t) or (region and not _REPORT.search(t)) or (region and is_open):
-        period = "next_48h" if _FUTURE.search(t) else "last_24h"
+    period = period_in(t, snow.clock())
+    future_ski = period != "last_24h" and _SKI.search(t) and not report_place(text)    # "ski tomorrow?"
+    if _TOP.search(t) or (region and not _REPORT.search(t)) or (region and is_open) or future_ski:
         args = {"region": region or "world", "period": period}
         if is_open:
             args["open_only"] = True
         return [("top_resorts", args)]
     if region:      # "how is the snow in the Alps?"
-        return [("top_resorts", {"region": region, "period": "last_24h"})]
+        return [("top_resorts", {"region": region, "period": period})]
     if _REPORT.search(t) or is_open:
         place = report_place(text)
         if place:
@@ -334,7 +364,7 @@ class Agent:
                 "Never guess snow amounts or weather: use the tools. The screen shows tool results as cards, "
                 "so reply in one to three short, friendly sentences. No URLs, images or code." + facts)
 
-    def verdict_prompt(self, kind, n=1, focus=None):
+    def verdict_prompt(self, kind, n=1, focus=None, period=None):
         """A short system prompt for the reply about a tool result (less to read: faster)."""
         base = ("You are Snow Finder, running as Qwen2.5-7B on an NXP Ara240 NPU. The screen already shows the "
                 "data to the user. Use ONLY the data; don't repeat all the numbers. No URLs, images or code. ")
@@ -347,6 +377,10 @@ class Agent:
         if kind == "resort_report":
             return base + ("In at most two short sentences, give a skier's verdict: a powder day, good, fair "
                            "or poor, and why (fresh snow, temperature, wind, coming snow).")
+        if period in PERIOD_HOURS and PERIOD_HOURS[period] > 0:
+            return base + (f"The amounts are snow FORECAST to fall {PERIODS[period]}, not snow that has fallen: "
+                           "say \"expected\" or \"forecast\". In one short sentence (at most 25 words), tell "
+                           "the skier where to go and why.")
         return base + "In one short sentence (at most 25 words), tell the skier where to go and why."
 
     def _budget_messages(self, system, extra, tools=True):
@@ -470,7 +504,8 @@ class Agent:
         extra = [{"role": "user", "content": text},
                  {"role": "assistant", "content": "", "tool_calls": calls}] + tool_msgs
         emit("status", "Writing a verdict on the Ara240…")
-        prompt = self.verdict_prompt(results[0].name, len(results), results[0].args.get("focus"))
+        prompt = self.verdict_prompt(results[0].name, len(results), results[0].args.get("focus"),
+                                     results[0].args.get("period"))
         reply = self._model_turn(self._budget_messages(prompt, extra, tools=False), None, emit,
                                  max_tokens=VERDICT_TOKENS)[0]
         if not reply:

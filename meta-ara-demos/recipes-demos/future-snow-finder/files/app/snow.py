@@ -46,7 +46,15 @@ REFRESH_S = float(os.environ.get("SNOW_REFRESH_MIN", "60")) * 60
 REGIONS = {"world": "the world", "north_america": "North America", "europe": "Europe", "asia": "Asia",
            "southern": "the Southern Hemisphere", "oceania": "Australia & New Zealand",
            "south_america": "South America"}
-PERIODS = {"last_24h": "in the last 24 hours", "next_48h": "in the next 48 hours"}
+# the windows the top 5 can rank by: snow that fell, or snow forecast to fall (hours from now)
+PERIODS = {"last_24h": "in the last 24 hours", "next_24h": "in the next 24 hours",
+           "next_48h": "in the next 48 hours", "next_5d": "in the next 5 days"}
+PERIOD_HOURS = {"last_24h": -24, "next_24h": 24, "next_48h": 48, "next_5d": 120}
+
+
+def period_title(period):
+    """'Most new snow in the last 24 hours' / 'Most snow forecast in the next 5 days'."""
+    return ("Most new snow " if PERIOD_HOURS[period] < 0 else "Most snow forecast ") + PERIODS[period]
 
 # WMO weather codes (Open-Meteo "weather_code") with emoji (the package pulls in the Noto Color
 # Emoji font, ttf-noto-emoji-color, to draw them)
@@ -245,7 +253,7 @@ class SnowData:
                 "elevation": ",".join(str(mid_elevation(r)) for r in chunk),
                 "hourly": "snowfall,snow_depth",
                 "current": "temperature_2m,weather_code,wind_speed_10m",
-                "past_days": 1, "forecast_days": 3, "timezone": "GMT",
+                "past_days": 1, "forecast_days": 7, "timezone": "GMT",     # 7: 5 days from now, from GMT midnight
             })
             try:
                 data = self.fetch(f"{FORECAST_URL}?{q}")
@@ -267,7 +275,8 @@ class SnowData:
                     "id": r["id"], "name": r["name"], "country": r["country"], "area": r.get("area", ""),
                     "region": r["region"], "base": r["base"], "top": r["top"], "lat": r["lat"], "lon": r["lon"],
                     "last_24h": self._sum(times, snow, now_h - dt.timedelta(hours=24), now_h),
-                    "next_48h": self._sum(times, snow, now_h, now_h + dt.timedelta(hours=48)),
+                    **{k: self._sum(times, snow, now_h, now_h + dt.timedelta(hours=h))
+                       for k, h in PERIOD_HOURS.items() if h > 0},
                     "depth": depth_now, "temp": cur.get("temperature_2m"), "wind": cur.get("wind_speed_10m"),
                     "text": text, "icon": icon, "in_season": in_season(r, month),
                     "lifts": self.lifts.status(r, month),
@@ -403,7 +412,7 @@ class SnowData:
             "hourly": "snowfall,snow_depth,freezing_level_height",
             "daily": "weather_code,temperature_2m_max,temperature_2m_min,snowfall_sum,wind_speed_10m_max",
             "current": "temperature_2m,weather_code,wind_speed_10m,wind_gusts_10m",
-            "past_days": 7, "forecast_days": 4, "timezone": "auto",
+            "past_days": 7, "forecast_days": 7, "timezone": "auto",
         })
         data = self.fetch(f"{FORECAST_URL}?{q}")
         if isinstance(data, dict):
@@ -443,7 +452,8 @@ class SnowData:
             "last_24h": self._sum(times, snow, now_h - dt.timedelta(hours=24), now_h),
             "last_72h": self._sum(times, snow, now_h - dt.timedelta(hours=72), now_h),
             "last_7d": self._sum(times, snow, now_h - dt.timedelta(days=7), now_h),
-            "next_48h": self._sum(times, snow, now_h, now_h + dt.timedelta(hours=48)),
+            **{k: self._sum(times, snow, now_h, now_h + dt.timedelta(hours=h))
+               for k, h in PERIOD_HOURS.items() if h > 0},
             "depth": depth_now, "freezing_level": freezing,
             "now": {"text": text, "icon": icon, "temp": cur.get("temperature_2m"),
                     "temp_base": (base.get("current") or {}).get("temperature_2m"),
@@ -476,7 +486,9 @@ class SnowData:
         lines += [f"New snow: last 24 h {u.snow(rep['last_24h'])}, last 72 h {u.snow(rep['last_72h'])}, "
                   f"last 7 days {u.snow(rep['last_7d'])}. Snow depth {u.depth(rep['depth'])}.",
                   f"Now: {n['text']}, {temps}, wind {u.wind(n['wind'])} (gusts {u.wind(n['gusts'])}), "
-                  f"freezing level {u.height(rep['freezing_level'])}."]
+                  f"freezing level {u.height(rep['freezing_level'])}.",
+                  f"Snow forecast: next 24 h {u.snow(rep.get('next_24h'))}, next 48 h {u.snow(rep.get('next_48h'))}, "
+                  f"next 5 days {u.snow(rep.get('next_5d'))}."]
         for d in rep["days"]:
             lines.append(f"{d['label']}: {d['text']}, snow {u.snow(d['snow'])}, "
                          f"{u.temp(d['low'])} to {u.temp(d['high'])}.")
@@ -486,7 +498,7 @@ class SnowData:
         u = self.units
         if not rows:
             return f"no data for {REGIONS.get(region, region)}"
-        head = (f"Most new snow {PERIODS[period]} in {REGIONS[region]} "
+        head = (f"{period_title(period)} in {REGIONS[region]} "
                 f"({'resorts reported open' if open_only else 'in-season resorts'}):")
         return head + "\n" + "\n".join(
             f"{i}. {r['name']} ({r['country']}{_open_tag(r)}): {u.snow(r[period])}, depth {u.depth(r['depth'])}, "

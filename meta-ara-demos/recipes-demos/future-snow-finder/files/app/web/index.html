@@ -95,7 +95,9 @@
       <h2 id="boardtitle">Top 5 for fresh snow</h2>
       <div class="row">
         <button class="chip on" data-period="last_24h">Last 24 h</button>
+        <button class="chip" data-period="next_24h">Next 24 h</button>
         <button class="chip" data-period="next_48h">Next 48 h</button>
+        <button class="chip" data-period="next_5d">Next 5 days</button>
       </div>
     </div>
     <div class="chips" id="regions"></div>
@@ -119,8 +121,8 @@
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
-const QUESTIONS = ["Best powder right now?", "Is Zermatt open?", "Best snow in Europe?",
-                   "Where will it snow next?", "Conditions at Whistler?", "Which resorts are open?"];
+const QUESTIONS = ["Best powder right now?", "Where to ski tomorrow?", "Where to ski this weekend?",
+                   "Is Zermatt open?", "Best snow in Europe?", "Conditions at Whistler?", "Which resorts are open?"];
 const REGIONS = [["world", "World"], ["north_america", "North America"], ["europe", "Europe"],
                  ["asia", "Asia"], ["southern", "Southern Hem."]];
 const PILLS = { ready: "● Qwen2.5-7B on Ara240: ready", loading: "◌ Loading Qwen2.5-7B…",

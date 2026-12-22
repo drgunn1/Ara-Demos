@@ -188,7 +188,14 @@ def set_overlay_image(element, rgba, width, height, stride, x=0, y=0, show_w=0, 
     and shown show_w x show_h video pixels (0: its own size; larger: scaled up when blended).
 
     Image, position and size go in one g_object_set call (no GIL, microseconds apart), so a frame
-    almost never sees a new image at the old position."""
+    almost never sees a new image at the old position.
+
+    Any other element (an identity in front of a G2D, see overlay_is_g2d) gets the image through
+    libfbov as overlay composition meta; show_w / show_h aren't supported there."""
+    if overlay_is_g2d(element):
+        arr = np.frombuffer(rgba, np.uint8)
+        _fbov.fbov_set_image(gobject_ptr(element), arr.ctypes.data, width, height, stride, x, y)
+        return
     global _pixbuf
     if _pixbuf is None:
         _pixbuf = C.CDLL("libgdk_pixbuf-2.0.so.0")
@@ -214,9 +221,19 @@ try:
     _fbov.fbov_wait.restype = None
     _fbov.fbov_release.argtypes = [C.c_void_p]
     _fbov.fbov_release.restype = None
-except OSError:
+    _fbov.fbov_set_image.argtypes = [C.c_void_p, C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int]
+    _fbov.fbov_set_image.restype = None
+    _fbov.fbov_is_meta.argtypes = [C.c_void_p]
+    _fbov.fbov_is_meta.restype = C.c_int
+except (OSError, AttributeError):  # AttributeError: a libfbov.so older than this file
     _fbov = None
 HAVE_FBOV = _fbov is not None
+
+
+def overlay_is_g2d(element):
+    """True when the overlay element hands its images to the G2D as overlay composition meta (any
+    element but a gdkpixbufoverlay; needs libfbov.so), False when it blends them itself."""
+    return _fbov is not None and bool(_fbov.fbov_is_meta(gobject_ptr(element)))
 
 
 def draw_boxes(element, dets, W, H, scale, labels=True):

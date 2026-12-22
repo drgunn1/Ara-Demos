@@ -1,0 +1,90 @@
+From: Future Electronics Ara240 demos
+Subject: [PATCH] media: imx-jpeg: strip FF00 padding before RST/EOI markers
+
+Some UVC webcams (Logitech C270, 046d:0825) end a restart interval with a
+whole byte of 1-padding, written as a stuffed 0xFF (FF 00) right before the
+RSTn or EOI marker. Software decoders (jpegdec) discard it, but the decoder
+hardware takes it for entropy data, decodes an extra MCU, and every later
+restart interval lands in the wrong place, so v4l2jpegdec output is
+scrambled. Remove such padding in buf_prepare, before vb2 syncs the buffer
+for the device. strip_rst_padding=0 turns it off.
+
+Upstream-Status: Pending
+
+---
+--- a/drivers/media/platform/nxp/imx-jpeg/mxc-jpeg.c	2026-12-17 13:41:00.830779957 -0700
++++ b/drivers/media/platform/nxp/imx-jpeg/mxc-jpeg.c	2026-12-17 13:41:00.831780005 -0700
+@@ -603,6 +603,11 @@
+ module_param(hw_timeout, int, 0644);
+ MODULE_PARM_DESC(hw_timeout, "MXC JPEG hw timeout, the number of milliseconds");
+ 
++static unsigned int strip_rst_padding = 1;
++module_param(strip_rst_padding, int, 0644);
++MODULE_PARM_DESC(strip_rst_padding,
++		 "Drop stuffed 0xFF padding bytes before RSTn/EOI markers (0=off, 1=on)");
++
+ static void mxc_jpeg_bytesperline(struct mxc_jpeg_q_data *q, u32 precision);
+ static void mxc_jpeg_sizeimage(struct mxc_jpeg_q_data *q);
+ 
+@@ -2063,6 +2068,52 @@
+ 	return 0;
+ }
+ 
++/*
++ * Some UVC webcams (e.g. Logitech C270, 046d:0825) end a restart interval
++ * with a whole byte of 1-padding, written as a stuffed 0xFF (FF 00) right
++ * before the RSTn or EOI marker. Software decoders discard it, but the
++ * decoder hardware takes it for entropy data, decodes an extra MCU, and
++ * every following restart interval lands at the wrong position, so the
++ * picture comes out scrambled. Remove such padding in place.
++ */
++static void mxc_jpeg_strip_rst_padding(struct mxc_jpeg_ctx *ctx,
++				       struct vb2_buffer *vb)
++{
++	struct v4l2_jpeg_header header;
++	u8 *buf = mxc_jpeg_get_plane_vaddr(vb, 0);
++	unsigned long size = mxc_jpeg_get_plane_payload(vb, 0);
++	unsigned long i, o, start;
++	u8 m;
++
++	if (!strip_rst_padding || !buf || size < 4)
++		return;
++
++	memset(&header, 0, sizeof(header));
++	if (v4l2_jpeg_parse_header(buf, size, &header) < 0 ||
++	    !header.restart_interval || header.ecs_offset >= size)
++		return;
++
++	start = header.ecs_offset;
++	for (i = o = start; i < size; i++) {
++		if (buf[i] == 0xff && i + 1 < size) {
++			m = buf[i + 1];
++			if ((m >= 0xd0 && m <= 0xd7) || m == 0xd9) {
++				/* marker: drop any FF 00 padding emitted just before it */
++				while (o >= start + 2 &&
++				       buf[o - 2] == 0xff && buf[o - 1] == 0x00)
++					o -= 2;
++			}
++		}
++		buf[o++] = buf[i];
++	}
++
++	if (o != size) {
++		dev_dbg(ctx->mxc_jpeg->dev, "stripped %lu RST padding bytes\n",
++			size - o);
++		vb2_set_plane_payload(vb, 0, o + vb->planes[0].data_offset);
++	}
++}
++
+ static int mxc_jpeg_buf_prepare(struct vb2_buffer *vb)
+ {
+ 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+@@ -2093,6 +2144,8 @@
+ 	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type)) {
+ 		vb2_set_plane_payload(vb, 0, 0);
+ 		vb2_set_plane_payload(vb, 1, 0);
++	} else if (ctx->mxc_jpeg->mode == MXC_JPEG_DECODE) {
++		mxc_jpeg_strip_rst_padding(ctx, vb);
+ 	}
+ 	return 0;
+ }

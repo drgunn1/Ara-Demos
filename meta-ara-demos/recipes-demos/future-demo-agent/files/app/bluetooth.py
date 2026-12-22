@@ -13,6 +13,7 @@ Environment: AGENT_BT_MODULE (default btnxpuart), AGENT_BT_ADAPTER (default hci0
 """
 import os
 import re
+import select
 import subprocess
 import time
 
@@ -39,8 +40,9 @@ class BluetoothError(Exception):
 
 
 class Bluetooth:
-    def __init__(self, run=None, sys_dir="/sys/class/bluetooth", sleep=time.sleep):
+    def __init__(self, run=None, sys_dir="/sys/class/bluetooth", sleep=time.sleep, session=None):
         self._run = run or self._subprocess
+        self._session = session or self._bluetoothctl_session
         self.sys_dir = sys_dir
         self.sleep = sleep
 
@@ -54,6 +56,52 @@ class Bluetooth:
         except subprocess.TimeoutExpired as e:
             out = e.stdout or ""
             return 124, out.decode(errors="replace") if isinstance(out, bytes) else out
+
+    @staticmethod
+    def _bluetoothctl_session(steps, timeout):
+        """One interactive bluetoothctl: send each (command, regex) step's command once the previous
+        step's regex has been printed, answer "yes" to the agent's questions (confirm a passkey,
+        authorize a service), and stop at the last step's regex or after timeout seconds.
+        Returns (rc, output): rc 0 if the last regex was seen, 124 on a timeout."""
+        try:
+            p = subprocess.Popen(["bluetoothctl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT)
+        except FileNotFoundError:
+            return 127, "bluetoothctl is not installed"
+        out, seen, answered, rc = "", 0, 0, 124
+        step, end = 0, time.monotonic() + timeout
+
+        def send(line):
+            p.stdin.write((line + "\n").encode())
+            p.stdin.flush()
+        try:
+            send(steps[0][0])
+            while time.monotonic() < end:
+                r, _, _ = select.select([p.stdout], [], [], 0.2)
+                if r:
+                    data = os.read(p.stdout.fileno(), 4096)
+                    if not data:
+                        break
+                    out += _ANSI.sub("", data.decode("utf-8", "replace"))
+                if out.count("(yes/no)") > answered:        # [agent] Confirm passkey 123456 (yes/no):
+                    answered += 1
+                    send("yes")
+                if re.search(steps[step][1], out[seen:]):
+                    seen = len(out)
+                    step += 1
+                    if step == len(steps):
+                        rc = 0
+                        break
+                    send(steps[step][0])
+            send("quit")
+        except OSError:
+            pass
+        finally:
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        return rc, out
 
     def _ctl(self, *args, timeout=15):
         rc, out = self._run(["bluetoothctl", *args], timeout)
@@ -153,9 +201,16 @@ class Bluetooth:
             raise BluetoothError(f"'{mac}' isn't a Bluetooth address")
         d = self.info(mac)
         if not d["paired"]:
-            # bluetoothctl registers its own agent; game controllers pair without a PIN. (No
-            # --timeout: with one, bluetoothctl waits all of it even after the pairing is done.)
-            rc, out = self._ctl("pair", mac, timeout=45)
+            # An agent must answer while pairing: a controller on Bluetooth LE (Xbox) asks to
+            # confirm a passkey, and with no agent BlueZ refuses ("No agent available").
+            # `bluetoothctl pair` as a one-off command has none, so: one interactive session, as
+            # when pairing by hand. It registers its agent at start (older versions on "agent"),
+            # makes it the default, and says yes to its questions.
+            rc, out = self._session([
+                ("agent NoInputNoOutput", r"Agent registered|Agent is already registered"),
+                ("default-agent", r"Default agent request successful|Failed to request default agent"),
+                (f"pair {mac}", r"Pairing successful|Failed to pair|not available"),
+            ], timeout=45)
             if not self.info(mac)["paired"]:
                 msg = re.findall(r"Failed to pair: (.*)", out)
                 raise BluetoothError("pairing failed" + (f": {msg[-1].strip()}" if msg else "")

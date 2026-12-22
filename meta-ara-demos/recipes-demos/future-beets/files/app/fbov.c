@@ -8,10 +8,19 @@
  *  - setting the element's image waits while the element blends the current frame (several ms),
  *    so it must not happen on the decode thread either.
  *
- * Build: gcc -O2 -shared -fPIC -o libfbov.so fbov.c $(pkg-config --cflags --libs cairo gobject-2.0) -l:libgdk_pixbuf-2.0.so.0
+ *
+ * The element is either a gdkpixbufoverlay, which blends the image into every frame on the CPU,
+ * or any other element (an identity) in front of "imxvideoconvert_g2d composition-meta-enable=true":
+ * then a pad probe on its src pad attaches the image to every frame as overlay composition meta
+ * and the G2D blends it. Blending 2 videos at 60 fps cost about half a core on the A55s.
+ *
+ * Build: gcc -O2 -shared -fPIC -o libfbov.so fbov.c \
+ *   $(pkg-config --cflags --libs cairo gobject-2.0 gdk-pixbuf-2.0 gstreamer-1.0 gstreamer-video-1.0)
  */
 #include <cairo.h>
 #include <glib-object.h>
+#include <gst/gst.h>
+#include <gst/video/video.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -32,8 +41,119 @@ static double crosshair_r(const float *d)
     return r > 6 ? r : 6;
 }
 
+/* ---- overlay composition meta (G2D blending): per element, the image to attach to its frames ---- */
+typedef struct {
+    GMutex mu;
+    GstVideoOverlayComposition *comp; /* NULL: nothing to draw */
+} MetaState;
+
+static GQuark meta_quark(void)
+{
+    static GQuark q;
+    if (!q)
+        q = g_quark_from_static_string("fbov-meta");
+    return q;
+}
+
+static void meta_state_free(gpointer p)
+{
+    MetaState *st = p;
+    if (st->comp)
+        gst_video_overlay_composition_unref(st->comp);
+    g_mutex_clear(&st->mu);
+    g_free(st);
+}
+
+/* every frame leaving the element: attach the current image (replacing an older one, e.g. on a
+ * paused frame that is sent again). The frame is shared with the inference branch: making it
+ * writable copies only the GstBuffer, not its pixels. */
+static GstPadProbeReturn meta_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    MetaState *st = data;
+    (void)pad;
+    g_mutex_lock(&st->mu);
+    GstVideoOverlayComposition *comp = st->comp ? gst_video_overlay_composition_ref(st->comp) : NULL;
+    g_mutex_unlock(&st->mu);
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!comp && !gst_buffer_get_video_overlay_composition_meta(buf))
+        return GST_PAD_PROBE_OK;
+    buf = gst_buffer_make_writable(buf);
+    GstVideoOverlayCompositionMeta *old;
+    while ((old = gst_buffer_get_video_overlay_composition_meta(buf)))
+        gst_buffer_remove_video_overlay_composition_meta(buf, old);
+    if (comp) {
+        gst_buffer_add_video_overlay_composition_meta(buf, comp);
+        gst_video_overlay_composition_unref(comp);
+    }
+    GST_PAD_PROBE_INFO_DATA(info) = buf;
+    return GST_PAD_PROBE_OK;
+}
+
+/* the element's state, set up (probe on its src pad) on first use; NULL for a gdkpixbufoverlay */
+static MetaState *meta_state(void *element)
+{
+    if (!strcmp(G_OBJECT_TYPE_NAME(element), "GstGdkPixbufOverlay"))
+        return NULL;
+    static GMutex setup;
+    g_mutex_lock(&setup);
+    MetaState *st = g_object_get_qdata(element, meta_quark());
+    if (!st) {
+        st = g_new0(MetaState, 1);
+        g_mutex_init(&st->mu);
+        g_object_set_qdata_full(element, meta_quark(), st, meta_state_free);
+        GstPad *pad = gst_element_get_static_pad(element, "src");
+        if (pad) {
+            gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, meta_probe, st, NULL);
+            gst_object_unref(pad);
+        }
+    }
+    g_mutex_unlock(&setup);
+    return st;
+}
+
+static void meta_set(MetaState *st, GstVideoOverlayComposition *comp)
+{
+    g_mutex_lock(&st->mu);
+    GstVideoOverlayComposition *old = st->comp;
+    st->comp = comp;
+    g_mutex_unlock(&st->mu);
+    if (old)
+        gst_video_overlay_composition_unref(old);
+}
+
+/* straight-alpha R,G,B,A bytes -> a composition with one rectangle at x, y (the overlay format is
+ * straight-alpha B,G,R,A bytes on little-endian) */
+static GstVideoOverlayComposition *meta_image(const guchar *rgba, int w, int h, int stride, int x, int y)
+{
+    GstBuffer *buf = gst_buffer_new_allocate(NULL, (gsize)w * h * 4, NULL);
+    GstMapInfo m;
+    gst_buffer_map(buf, &m, GST_MAP_WRITE);
+    for (int r = 0; r < h; r++) {
+        const guchar *s = rgba + (gsize)r * stride;
+        guchar *d = m.data + (gsize)r * w * 4;
+        for (int c = 0; c < w; c++, s += 4, d += 4) {
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+        }
+    }
+    gst_buffer_unmap(buf, &m);
+    gst_buffer_add_video_meta(buf, GST_VIDEO_FRAME_FLAG_NONE, GST_VIDEO_OVERLAY_COMPOSITION_FORMAT_RGB, w, h);
+    GstVideoOverlayRectangle *rect = gst_video_overlay_rectangle_new_raw(buf, x, y, w, h,
+                                                                         GST_VIDEO_OVERLAY_FORMAT_FLAG_NONE);
+    gst_buffer_unref(buf);
+    GstVideoOverlayComposition *comp = gst_video_overlay_composition_new(rect);
+    gst_video_overlay_rectangle_unref(rect);
+    return comp;
+}
+
+/* hand the image (straight R,G,B,A; this takes ownership of rgba, a g_malloc'd block) to the element */
 static void set_image(void *element, guchar *rgba, int w, int h, int stride, int x, int y)
 {
+    MetaState *st = meta_state(element);
+    if (st) {
+        meta_set(st, meta_image(rgba, w, h, stride, x, y));
+        g_free(rgba);
+        return;
+    }
     GdkPixbuf *pb = gdk_pixbuf_new_from_data(rgba, GDK_COLORSPACE_RGB, TRUE, 8, w, h, stride,
                                              (GdkPixbufDestroyNotify)g_free, NULL);
     /* image and position in one call, so a frame almost never sees a new image at the old place */
@@ -44,7 +164,31 @@ static void set_image(void *element, guchar *rgba, int w, int h, int stride, int
 
 static void set_empty(void *element)
 {
-    set_image(element, g_malloc0(4), 1, 1, 4, 0, 0);
+    MetaState *st = meta_state(element);
+    if (st)
+        meta_set(st, NULL);
+    else
+        set_image(element, g_malloc0(4), 1, 1, 4, 0, 0);
+}
+
+/* For images drawn elsewhere (weed_demo.py's pycairo HUD / crop outline) on an element that isn't
+ * a gdkpixbufoverlay: straight R,G,B,A, copied. w or h < 2 with a transparent image: nothing. */
+void fbov_set_image(void *element, const guchar *rgba, int w, int h, int stride, int x, int y)
+{
+    MetaState *st = meta_state(element);
+    if (!st)
+        return;
+    if (w * h <= 1 && rgba[3] == 0) {
+        meta_set(st, NULL);
+        return;
+    }
+    meta_set(st, meta_image(rgba, w, h, stride, x, y));
+}
+
+/* 1: images on this element are blended by the G2D (overlay meta), 0: it is a gdkpixbufoverlay */
+int fbov_is_meta(void *element)
+{
+    return meta_state(element) != NULL;
 }
 
 /* Draw n detections (frame coordinates, frame W x H) into an image cropped to the area that has

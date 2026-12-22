@@ -256,8 +256,23 @@ class Demo:
             # inference branch) before drawing, and blends 2.25x fewer pixels than at 1920x1080.
             dw, dh = self.ov_wh
             scale = "" if (dw, dh) == (W, H) else f"imxvideoconvert_g2d ! video/x-raw,format=BGRx,width={dw},height={dh} ! "
-            display = (f"t. ! queue name=dq max-size-buffers=2 leaky=downstream ! {scale}videoconvert ! "
-                       f"video/x-raw,format=BGRx ! gdkpixbufoverlay name=ov ! {sink}")
+            if gstfast.HAVE_FBOV and sink.startswith("imxvideoconvert_g2d") and not os.environ.get("FB_CPU_OVERLAY"):
+                # The sink's G2D blends the image (libfbov attaches it to every frame as overlay
+                # composition meta on the identity's src pad): gdkpixbufoverlay's CPU blend took
+                # about a quarter core per 60 fps video. FB_CPU_OVERLAY=1 goes back to it.
+                # RGBx out: with the same caps on both sides the G2D runs in passthrough and blends
+                # into the frame in place, and that frame is shared with the inference branch (the
+                # model would see the boxes). A format change makes it write a new buffer.
+                sink = sink.replace("imxvideoconvert_g2d",
+                                    "imxvideoconvert_g2d composition-meta-enable=true ! video/x-raw,format=RGBx", 1)
+                # Not leaky: the sink showed the source G2D's own buffers before, and their small
+                # pool held decoding to the display's pace. The blending G2D copies them, so files
+                # would decode as fast as they can: the sink then waited on frames seconds ahead
+                # and showed ~1 fps. A full queue now holds the decoder back instead.
+                display = f"t. ! queue name=dq max-size-buffers=2 ! {scale}identity name=ov ! {sink}"
+            else:
+                display = (f"t. ! queue name=dq max-size-buffers=2 leaky=downstream ! {scale}videoconvert ! "
+                           f"video/x-raw,format=BGRx ! gdkpixbufoverlay name=ov ! {sink}")
         self.disp = []
         # inference input: G2D scales to the aspect-correct size; letterbox + int8 (+ CHW) in on_frame()
         g2d = (f"t. ! queue max-size-buffers=1 leaky=downstream ! {crop}imxvideoconvert_g2d ! "

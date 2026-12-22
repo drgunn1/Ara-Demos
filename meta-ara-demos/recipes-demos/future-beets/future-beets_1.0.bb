@@ -25,8 +25,9 @@ S = "${UNPACKDIR}"
 
 inherit systemd pkgconfig
 
-# libfbov.so (app/fbov.c): draws the detection boxes on a C thread for gdkpixbufoverlay
-DEPENDS = "cairo glib-2.0 gdk-pixbuf"
+# libfbov.so (app/fbov.c): draws the detection boxes on a C thread, for gdkpixbufoverlay or as
+# overlay composition meta that the G2D blends
+DEPENDS = "cairo glib-2.0 gdk-pixbuf gstreamer1.0 gstreamer1.0-plugins-base"
 
 # where everything lives on the target; run_demo_qt.sh works relative to its own folder
 APPDIR = "/opt/ara-demos/future-beets"
@@ -35,7 +36,7 @@ do_configure[noexec] = "1"
 
 do_compile() {
     ${CC} ${CFLAGS} ${LDFLAGS} -shared -fPIC -o ${B}/libfbov.so ${S}/app/fbov.c \
-        $(pkg-config --cflags --libs cairo gobject-2.0 gdk-pixbuf-2.0)
+        $(pkg-config --cflags --libs cairo gobject-2.0 gdk-pixbuf-2.0 gstreamer-1.0 gstreamer-video-1.0)
 }
 
 do_install() {

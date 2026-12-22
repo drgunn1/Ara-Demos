@@ -41,7 +41,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from agent import Agent
-from snow import PERIODS, REGIONS, SnowError
+from snow import PERIOD_HOURS, PERIODS, REGIONS, SnowError, period_title
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.join(HERE, "web", "index.html")
@@ -74,7 +74,8 @@ def lan_address():
 # ------------------------------------------------------------------------- display strings
 def fmt_row(r, u, period):
     return dict(r, fmt={"amount": u.snow(r.get(period)), "last_24h": u.snow(r.get("last_24h")),
-                        "next_48h": u.snow(r.get("next_48h")), "depth": u.depth(r.get("depth")),
+                        **{k: u.snow(r.get(k)) for k in PERIOD_HOURS if k != "last_24h"},
+                        "depth": u.depth(r.get("depth")),
                         "temp": u.temp(r.get("temp")), "elev": _elev(u, r)})
 
 
@@ -84,7 +85,7 @@ def fmt_report(c, u):
             for d in c.get("days") or []]
     return dict(c, days=days, fmt={
         "last_24h": u.snow(c.get("last_24h")), "last_72h": u.snow(c.get("last_72h")),
-        "last_7d": u.snow(c.get("last_7d")), "next_48h": u.snow(c.get("next_48h")),
+        "last_7d": u.snow(c.get("last_7d")), **{k: u.snow(c.get(k)) for k in PERIOD_HOURS if k != "last_24h"},
         "depth": u.depth(c.get("depth")), "elev": _elev(u, c), "freezing_level": u.height(c.get("freezing_level")),
         "temp": u.temp(n.get("temp")), "temp_top": u.temp(n.get("temp_top")), "temp_base": u.temp(n.get("temp_base")),
         "wind": u.wind(n.get("wind")), "gusts": u.wind(n.get("gusts"))})
@@ -93,7 +94,7 @@ def fmt_report(c, u):
 def fmt_card(c, u):
     if c.get("type") == "top":
         return dict(c, rows=[fmt_row(r, u, c["period"]) for r in c["rows"]],
-                    title=f"Most new snow {PERIODS[c['period']]}: {REGIONS[c['region']]}"
+                    title=f"{period_title(c['period'])}: {REGIONS[c['region']]}"
                           + (", open resorts" if c.get("open_only") else ""))
     if c.get("type") == "report":
         return fmt_report(c, u)
