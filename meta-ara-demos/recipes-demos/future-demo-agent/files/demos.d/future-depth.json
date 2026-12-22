@@ -70,5 +70,6 @@
       "Loading DINOv3 onto the Ara240…"
     ]
   ],
-  "order": 15
+  "order": 15,
+  "needs_ara": true
 }

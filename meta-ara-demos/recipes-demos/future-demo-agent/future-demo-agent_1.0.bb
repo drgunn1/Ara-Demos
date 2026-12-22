@@ -10,7 +10,7 @@ for the games. The demos it knows are JSON manifests in /usr/share/ara-demos/dem
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r13"
+PR = "r15"
 
 LICENSE = "Proprietary"
 LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=6f0ed1882082f8ef55c7b8e937abe98e"
@@ -35,7 +35,7 @@ do_compile[noexec] = "1"
 
 do_install() {
     install -d ${D}${APPDIR}/assets
-    for f in demo_agent.py agent.py gui.py registry.py llm_client.py weather.py news.py stocks.py knowledge.py bluetooth.py model_setup.py autoupdate.py ara_metrics.py; do
+    for f in demo_agent.py agent.py gui.py registry.py ara.py llm_client.py weather.py news.py stocks.py knowledge.py bluetooth.py model_setup.py autoupdate.py ara_metrics.py; do
         install -m 0644 ${S}/app/$f ${D}${APPDIR}/
     done
     install -m 0644 ${S}/app/assets/future_electronics_logo.svg ${D}${APPDIR}/assets/

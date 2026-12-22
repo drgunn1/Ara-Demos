@@ -22,6 +22,7 @@ Remote:  pkill -USR1 -f "python3 [w]eed_demo_qt"  (pause)    pkill -USR2 -f "pyt
   python3 weed_demo_qt.py --model ara576hwc_u8/model/model.dvm --ioparams ara576hwc_u8/ioparams.json --loop videos576/*.mp4
 """
 import argparse
+import glob
 import html
 import json
 import os
@@ -68,15 +69,56 @@ MULTI_NAMES = {2: "side by side", 4: "2×2 mosaic"}
 LAYOUT_NAMES = {1: "1", 2: "2  (side by side)", 4: "4  (2×2)"}
 TILE_W = 768  # several videos: each video is scaled to this width on the G2D before the boxes are blended
 
+# the models for the i.MX95's Neutron NPU (package future-beets-neutron-model): file, name, what it does
+NEUTRON_MODELS = {
+    "fast": ("fast_768x448.tflite", "NXP i.MX95 eIQ Neutron NPU, fast model",
+             "about 60 inferences/s, about 30 ms frame to aim point"),
+    "accurate": ("accurate_1024x576.tflite", "NXP i.MX95 eIQ Neutron NPU, accurate model",
+                 "about 34 inferences/s, about 70 ms frame to aim point, finds more of the weeds"),
+}
+CHOICES = {"ara240": "Ara240", "fast": "Neutron, fast", "accurate": "Neutron, accurate"}  # the panel's Model list
+
+
+def neutron_path(name):
+    """The file of a Neutron model given by name (NEUTRON_MODELS) or as a path."""
+    if name in NEUTRON_MODELS:
+        return os.path.join(HERE, "neutron576", NEUTRON_MODELS[name][0])
+    return name
+
+
+def ara240_present():
+    """An Ara240 on the PCIe bus (vendor 1e58)."""
+    for f in glob.glob("/sys/bus/pci/devices/*/vendor"):
+        try:
+            with open(f) as v:
+                if v.read().strip() == "0x1e58":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def available(a):
+    """The keys of CHOICES that can run on this board."""
+    ok = {k for k in NEUTRON_MODELS if os.path.exists(neutron_path(k))} if os.path.exists(weed_demo.NEUTRON_DELEGATE) else set()
+    if a.ara_model and os.path.exists(a.ara_model) and ara240_present():
+        ok.add("ara240")
+    return ok
+
+
 NEUTRON_HTML = """
 <h3>Running on the i.MX95's own NPU</h3>
-<p>This run uses the <b>eIQ Neutron NPU</b> inside the i.MX95 instead of the Ara240 (picked at start-up, or --neutron): the same model
-(YOLO11s-pose, 1024&times;576), quantised to int8 and compiled with the <b>eIQ Neutron SDK</b>, run by
-TensorFlow Lite with NXP's Neutron delegate. About 86% of the layers run on Neutron; the attention
-block's matrix products and softmax stay on the A55 cores. About <b>70 ms per frame</b> (about 14
-inferences a second) against about 11 ms on the Ara240; detection quality is the same as the float
-model's on PhenoBench validation images (sugar beet P 0.90 / R 0.91, weed P 0.81 / R 0.70 at 0.55).
-The notes below describe the Ara240 build.</p>
+<p>This run uses the <b>eIQ Neutron NPU</b> inside the i.MX95 instead of the Ara240. Two models can be picked at
+start-up, in the panel's Model list or with --neutron-model:</p>
+<ul>
+<li><b>fast</b>: 768&times;448 input, about 60 inferences a second, about 30 ms from frame to aim point
+(PhenoBench validation images at 0.55: sugar beet P 0.96 / R 0.87, weed P 0.86 / R 0.65).</li>
+<li><b>accurate</b>: 1024&times;576 input, about 34 inferences a second, about 70 ms
+(sugar beet P 0.96 / R 0.89, weed P 0.83 / R 0.72).</li>
+</ul>
+<p>Both are YOLO11s-pose with ReLU activations and without the attention block, so the whole network runs on
+Neutron. They take the G2D's RGB pixels as they are (uint8), were compiled with the <b>eIQ Neutron SDK</b> and
+are run by TensorFlow Lite with NXP's Neutron delegate. The notes below describe the Ara240 build.</p>
 """
 
 INFO_HTML = f"""
@@ -494,6 +536,19 @@ def size_text(n):
     return f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{max(1, round(n / 1e3))} kB"
 
 
+def run_again(argv):
+    """Replace this process by a new run of the app. Nothing open may survive into it: the Neutron
+    driver holds a lock on /run/lock/neutron.lock, and the new run would wait for it for ever."""
+    for fd in map(int, os.listdir("/proc/self/fd")):
+        if fd > 2:
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:  # the listing's own descriptor, closed by now
+                pass
+    sys.stdout.flush()
+    os.execv(sys.executable, [sys.executable] + argv)
+
+
 def under_service():
     """True when started by future-beets.service (an update restarts the service itself)."""
     try:
@@ -598,6 +653,7 @@ class Window(QWidget):
         if demo.backend == "ara2":  # Neutron has no utilisation / temperature readout here
             stat("npu", "NPU utilisation")
             stat("temp", "NPU temperature")
+        self.mbox = QComboBox()  # which NPU and model: a change restarts the app with it
         section("NXP i.MX95 HOST")
         stat("cpu", "CPU utilisation")
         self.cpu = CpuMeter()
@@ -624,7 +680,15 @@ class Window(QWidget):
             self.fbox.addItem(str(n), n)
         self.fbox.setCurrentIndex(self.fbox.findData(demo.a.frames))
         self.fbox.activated.connect(lambda i: self.set_frames(self.fbox.itemData(i)))
-        for key, name, box in (("layout", "Videos at once", self.nbox), ("panel", "Source list sets", self.pbox),
+        can = available(demo.a) | {demo.a.choice}
+        for k, name in CHOICES.items():
+            if k in can:
+                self.mbox.addItem(name, k)
+        if demo.a.choice not in CHOICES:  # a model file given on the command line
+            self.mbox.addItem(os.path.basename(demo.a.choice), demo.a.choice)
+        self.mbox.setCurrentIndex(self.mbox.findData(demo.a.choice))
+        self.mbox.activated.connect(lambda i: self.set_model(self.mbox.itemData(i)))
+        for key, name, box in (("npumodel", "NPU / model", self.mbox), ("layout", "Videos at once", self.nbox), ("panel", "Source list sets", self.pbox),
                                ("frames", "Frames in flight", self.fbox)):
             k = QLabel(name)
             k.setProperty("class", "key")
@@ -863,6 +927,25 @@ class Window(QWidget):
         self.fbox.setCurrentIndex(self.fbox.findData(k))
         if self.frames_in_flight(self.n_videos) != before:
             self.set_layout(self.n_videos)
+
+    def set_model(self, key):
+        """Run on another NPU / model: the app closes as usual and main() starts it again with the
+        choice, the same number of videos, frames in flight and headless setting."""
+        a = self.demo.a
+        if key == a.choice:
+            return
+        opts = ["--npu", "ara240"] if key == "ara240" else ["--npu", "neutron", "--neutron-model", key]
+        opts += ["--clips", str(self.n_videos), "--frames", str(self.fbox.currentData())]
+        if self.demo.headless:
+            opts.append("--headless")
+        for k, src in enumerate(self.panel_src[: self.n_videos]):  # each video keeps its source
+            if src[0] == "file":
+                opts += ["--video", f"{k + 1}={src[1]}"]
+            elif src[0] == "camera" and src[1] in self.cameras:
+                opts += ["--video", f"{k + 1}=camera{self.cameras.index(src[1]) + 1}"]
+        print(f"switching to {CHOICES.get(key, key)}", flush=True)
+        self.demo.restart_with = opts
+        self.demo.close_now()
 
     def set_layout(self, n):
         """1, 2 (side by side) or 4 (2x2 mosaic) videos at once, each playing its own source
@@ -1114,8 +1197,7 @@ class Window(QWidget):
             x.stop()
             x.set_remote(None)
         d.stop_metrics()
-        sys.stdout.flush()
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        run_again(sys.argv)
 
     def update_stats(self):
         """Statistics of the video, or of the whole mosaic: detections and inference rate are
@@ -1156,7 +1238,7 @@ class Window(QWidget):
         self.keys["lag"].setText("Capture → aim" if live else "Frame → aim")
         self.vals["lag"].setText(f"{mean(lags):.0f} ms" if lags else "--")
         self.vals["zoom"].setText("fit" if getattr(d, "zoom", None) is None else f"{d.zoom:g}×")
-        self.vals["model"].setText(f"{d.in_w}×{d.in_h} int8")
+        self.vals["model"].setText(f"{d.in_w}×{d.in_h} {'uint8' if d.raw_in else 'int8'}")
         if multi:
             srcs = [getattr(x, "source", "") for x in chans]
             ncam = sum(map(sources.is_camera, srcs))
@@ -1204,8 +1286,9 @@ def edge_safe_cursor():
     return QCursor(pm, 0, 0)
 
 
-def choose_npu(app, ara_ok, neutron_ok):
-    """Start-up dialog: which NPU runs the model. Returns "ara240", "neutron" or None (Quit)."""
+def choose_npu(app, ok):
+    """Start-up dialog: which NPU and model. ok: the ones this board can run (available()).
+    Returns a key of CHOICES or None (Quit)."""
     dlg = QDialog()
     dlg.setWindowTitle(f"{TITLE}: choose the NPU")
     dlg.setStyleSheet(
@@ -1226,23 +1309,23 @@ def choose_npu(app, ara_ok, neutron_ok):
     v.addWidget(QLabel("Which NPU should run the weed / sugar beet model?", objectName="s"))
     choice = []
 
-    def option(key, name, text, ok):
-        b = QPushButton(f"{name}\n{text}" if ok else f"{name}\nnot available on this board")
-        b.setEnabled(ok)
+    def option(key, name, text, on):
+        b = QPushButton(f"{name}\n{text}" if on else f"{name}\nnot available on this board")
+        b.setEnabled(on)
         b.clicked.connect(lambda: (choice.append(key), dlg.accept()))
         v.addWidget(b)
         return b
 
-    ara = option("ara240", "NXP Ara240 DNPU (PCIe)", "about 55 inferences/s, about 40 ms frame to aim point", ara_ok)
-    option("neutron", "NXP i.MX95 eIQ Neutron NPU (on chip)",
-           "about 21 inferences/s, about 120 ms frame to aim point", neutron_ok)
+    buttons = [option("ara240", "NXP Ara240 DNPU (PCIe)", "about 60 inferences/s, about 25 ms frame to aim point", "ara240" in ok)]
+    for k, (_, name, text) in NEUTRON_MODELS.items():
+        buttons.append(option(k, name, text, k in ok))
     row = QHBoxLayout()
     row.addStretch(1)
     q = QPushButton("Quit", objectName="quit")
     q.clicked.connect(dlg.reject)
     row.addWidget(q)
     v.addLayout(row)
-    (ara if ara_ok else q).setFocus()  # Enter picks the Ara240
+    next((b for b in buttons if b.isEnabled()), q).setFocus()  # Enter picks the first one that can run
     dlg.exec()
     return choice[0] if choice else None
 
@@ -1252,10 +1335,11 @@ def main():
     ap.add_argument("videos", nargs="+")
     ap.add_argument("--model", required=True, help="Ara240 model (model.dvm), or a Neutron .tflite model")
     ap.add_argument("--ioparams", help="Ara240 model's ioparams.json (not needed for a Neutron .tflite model)")
-    ap.add_argument("--neutron-model", default=os.path.join(HERE, "neutron576", "model.tflite"),
-                    help="the model for the i.MX95's eIQ Neutron NPU")
-    ap.add_argument("--npu", choices=("ask", "ara240", "neutron"), default="ask",
-                    help="NPU to run the model on; 'ask' (default): a dialog at start-up")
+    ap.add_argument("--neutron-model", default="fast",
+                    help="the model for the i.MX95's eIQ Neutron NPU: 'fast' (default), 'accurate' or a .tflite file")
+    ap.add_argument("--npu", choices=("ask", "auto", "ara240", "neutron"), default="ask",
+                    help="NPU to run the model on; 'ask' (default): a dialog at start-up; 'auto': the Ara240 "
+                         "if the board has one, else Neutron")
     ap.add_argument("--neutron", action="store_const", const="neutron", dest="npu", help="same as --npu neutron")
     ap.add_argument("--weed-conf", type=float, default=0.55)
     ap.add_argument("--beet-conf", type=float, default=0.55)
@@ -1286,17 +1370,23 @@ def main():
     QApplication.setAttribute(Qt.AA_DontCreateNativeWidgetSiblings)
     app = QApplication(sys.argv[:1])
     app.setOverrideCursor(edge_safe_cursor())  # every window, dialog and drop-down list (see there)
-    neutron_ok = os.path.exists(a.neutron_model) and os.path.exists(weed_demo.NEUTRON_DELEGATE)
+    a.ara_model = None if a.model.endswith(".tflite") else a.model
     if a.model.endswith(".tflite"):  # --model given as a Neutron model: no choice to make
         a.npu, a.neutron_model = "neutron", a.model
     elif a.npu == "ask":
-        a.npu = choose_npu(app, os.path.exists(a.model), neutron_ok)
+        a.npu = choose_npu(app, available(a))
         if a.npu is None:
             return
+        if a.npu in NEUTRON_MODELS:
+            a.npu, a.neutron_model = "neutron", a.npu
+    if a.npu == "auto":
+        a.npu = "ara240" if "ara240" in available(a) else "neutron"
     if a.npu == "neutron":
-        if not neutron_ok:
-            sys.exit(f"Neutron NPU: no model ({a.neutron_model}) or no delegate ({weed_demo.NEUTRON_DELEGATE})")
-        a.model, a.ioparams = a.neutron_model, None
+        path = neutron_path(a.neutron_model)
+        if not (os.path.exists(path) and os.path.exists(weed_demo.NEUTRON_DELEGATE)):
+            sys.exit(f"Neutron NPU: no model ({path}) or no delegate ({weed_demo.NEUTRON_DELEGATE})")
+        a.model, a.ioparams = path, None
+    a.choice = "ara240" if a.npu == "ara240" else a.neutron_model  # what the panel's Model list shows
     demo = QtDemo(a, app)
     win = Window(demo)
     for spec in a.video:  # --video K=SOURCE
@@ -1338,6 +1428,10 @@ def main():
                      timeout=lambda: [x.report() for x in [demo] + demo.peers])
         rep.start()
     demo.run()
+    if getattr(demo, "restart_with", None):  # Window.set_model
+        argv = [v for i, v in enumerate(sys.argv) if v not in ("--headless", "--neutron", "--quad", "--video")
+                and not v.startswith("--video=") and (i == 0 or sys.argv[i - 1] != "--video")]
+        run_again(argv + demo.restart_with)  # later options win
 
 
 if __name__ == "__main__":

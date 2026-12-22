@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 import autoupdate
 from ara_metrics import AraMetrics
 from agent import needs_controller
+from registry import NEEDS_ARA
 from bluetooth import PAIRING_HELP
 from llm_client import LLM_DIR, LOAD_TIMES, LoadWatchdog, model_storage
 from model_setup import STATUS as SETUP_STATUS, describe as describe_setup, read_status as read_setup
@@ -82,8 +83,9 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 """
 
 STATE_COLORS = {"running": GREEN, "starting": "#f5b301", "failed": "#ff4d42", "stopped": "#7d888e",
-                "not installed": "#5f696e"}
+                "not installed": "#5f696e", NEEDS_ARA: "#f5b301"}
 LLM_PILLS = {
+    "noara": ("● No Ara240 module: AI assistant off", "#7a2a25", "white"),
     "ready": ("● Qwen2.5-7B on Ara240: ready", GREEN, "white"),
     "loading": ("◌ Loading Qwen2.5-7B onto the Ara240…", "#f5b301", "#15181a"),
     "absent": ("◌ Loading Qwen2.5-7B onto the Ara240…", "#f5b301", "#15181a"),
@@ -429,6 +431,65 @@ class LoadingScreen(QFrame):
 
 
 # ------------------------------------------------------------------------------------ controllers
+class AraNotice(QFrame):
+    """Over the whole window when the agent starts on a board without an Ara240: what is missing.
+    It closes with its button, or by itself so that an unattended board ends up in the menu."""
+    SECONDS = 30
+
+    def __init__(self, parent, off):
+        super().__init__(parent)
+        self.setObjectName("veil")
+        outer = QVBoxLayout(self)
+        outer.addStretch(1)
+        box = QFrame()
+        box.setObjectName("loadbox")
+        box.setFixedWidth(980)
+        v = QVBoxLayout(box)
+        v.setContentsMargins(44, 36, 44, 32)
+        v.setSpacing(18)
+        v.addWidget(_label("No Ara240 module found", "loadtitle"))
+        v.addWidget(_label("An NXP Ara240 module is needed for the full demo experience.", "loadstep"))
+        text = ("Without it, the AI assistant can't answer open questions"
+                + (f", and {' and '.join(off)} can't run" if off else "") + ". The other demos work, including "
+                "Future Beets on the i.MX95's own Neutron NPU.\n\nTo use the Ara240, power the board off, fit the "
+                "module and start again.")
+        v.addWidget(_label(text))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.left = self.SECONDS
+        self.ok = _button("", self.finish, "primary")
+        row.addWidget(self.ok)
+        v.addLayout(row)
+        line = QHBoxLayout()
+        line.addStretch(1)
+        line.addWidget(box)
+        line.addStretch(1)
+        outer.addLayout(line)
+        outer.addStretch(1)
+        self.tick = QTimer(self)
+        self.tick.timeout.connect(self._tick)
+        self.tick.start(1000)
+        self._show_left()
+        self.setGeometry(parent.rect())
+        self.raise_()
+        self.show()
+        self.ok.setFocus()
+
+    def _show_left(self):
+        self.ok.setText(f"Continue without the Ara240 ({self.left})")
+
+    def _tick(self):
+        self.left -= 1
+        self._show_left()
+        if self.left <= 0:
+            self.finish()
+
+    def finish(self, *_):
+        self.tick.stop()
+        self.hide()
+        self.parentWidget().input.setFocus()
+
+
 class ControllerFlow(QObject):
     """The game-controller card: before a game, ask whether to bring up Bluetooth; then wait for
     a paired controller to connect, or search for and pair a new one; then start the game. Each
@@ -701,7 +762,8 @@ class AgentWindow(QWidget):
         agent.llm_ready = lambda: self.llm_state == "ready"
 
         self.setObjectName("root")
-        self.setWindowTitle("Future Electronics Ara240 Demo Agent")
+        self.setWindowTitle("Future Electronics Ara240 Demo Agent" if self.reg.ara else
+                            "Future Electronics Demo Agent")
         self.setStyleSheet(STYLE)
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
@@ -716,7 +778,14 @@ class AgentWindow(QWidget):
 
         QShortcut(QKeySequence("Ctrl+Q"), self, self.close)
         self.welcome()
-        threading.Thread(target=self._watch_llm, daemon=True).start()
+        self.notice = None
+        if self.reg.ara:
+            threading.Thread(target=self._watch_llm, daemon=True).start()
+        else:                        # nothing to run the AI model on: the demos and the clear requests only
+            self.boot_done = True
+            self._on_llm("noara", None)
+            off = [m["title"] for m in self.reg.visible() if self.reg.blocked(m) and self.reg.version(m)]
+            self.notice = AraNotice(self, off)
         self.poll = QTimer(self)
         self.poll.timeout.connect(self.refresh_states)
         self.poll.start(4000)
@@ -735,6 +804,8 @@ class AgentWindow(QWidget):
         super().resizeEvent(e)
         if hasattr(self, "loading"):
             self.loading.setGeometry(self.rect())
+        if getattr(self, "notice", None):
+            self.notice.setGeometry(self.rect())
 
     def changeEvent(self, e):
         super().changeEvent(e)
@@ -763,9 +834,11 @@ class AgentWindow(QWidget):
             lay.addWidget(box)
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        titles.addWidget(_label("Ara240 Demo Agent", "title"))
+        titles.addWidget(_label("Ara240 Demo Agent" if self.reg.ara else "Demo Agent", "title"))
         titles.addWidget(_label("Ask about the Ara240 demos on this NXP i.MX95 board. "
-                                "The AI runs right here on the Ara240, with no cloud.", "subtitle"))
+                                "The AI runs right here on the Ara240, with no cloud." if self.reg.ara else
+                                "The demos on this NXP i.MX95 board. Add an NXP Ara240 module for the AI "
+                                "assistant and all the demos.", "subtitle"))
         lay.addLayout(titles, 1)
         self.pill = _label("", "pill", wrap=False)
         lay.addWidget(self.pill, 0, Qt.AlignVCenter)
@@ -803,7 +876,8 @@ class AgentWindow(QWidget):
         # quick questions, three to a row (touch screens may have no keyboard)
         questions = ["What demos are available?", "Are the demos up to date?", "What's the weather?",
                      "What's in the news?", "How's the stock market?", "Who is Future Electronics?"]
-        questions += [f"Run {m.get('short_title', m['title'])}" for m in self.reg.visible()[:3]]
+        questions += [f"Run {m.get('short_title', m['title'])}" for m in [
+            m for m in self.reg.visible() if not self.reg.blocked(m)][:3]]
         for i in range(0, len(questions), 3):
             chips = QHBoxLayout()
             chips.setSpacing(10)
@@ -816,7 +890,8 @@ class AgentWindow(QWidget):
         row = QHBoxLayout()
         row.setSpacing(10)
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Ask me about the Ara240 demos…")
+        self.input.setPlaceholderText("Ask me about the Ara240 demos…" if self.reg.ara else
+                                      "Try: what demos are available?")
         self.input.returnPressed.connect(lambda: self.send(self.input.text()))
         row.addWidget(self.input, 1)
         self.send_btn = _button("Send", self._send_clicked, "primary")
@@ -879,11 +954,28 @@ class AgentWindow(QWidget):
         for b in (info, stop, run):
             row.addWidget(b)
         v.addLayout(row)
+        extra = self._option_buttons(m)
+        if extra:
+            v.addWidget(extra)
         url = _label("", "small", rich=True)
         url.hide()
         v.addWidget(url)
-        self.tiles[m["id"]] = {"state": state, "ver": ver, "run": run, "stop": stop, "url": url}
+        self.tiles[m["id"]] = {"state": state, "ver": ver, "run": run, "stop": stop, "url": url, "extra": extra}
         return t
+
+    def _option_buttons(self, m):
+        """A row of buttons that start the demo with one of its options (run_buttons), or None."""
+        if not m.get("run_buttons"):
+            return None
+        w = QWidget()
+        row = QHBoxLayout(w)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(_label(m.get("run_buttons_title", ""), "small", wrap=False))
+        row.addStretch(1)
+        for text, opt in m["run_buttons"]:
+            row.addWidget(_button(text, lambda _=False, i=m["id"], o=opt: self.direct(
+                "run_demo", {"demo": i, "option": o})))
+        return w
 
     # -- conversation ---------------------------------------------------------------------
     def _add(self, widget):
@@ -895,6 +987,13 @@ class AgentWindow(QWidget):
             self.scroll.verticalScrollBar().maximum()))
 
     def welcome(self):
+        if not self.reg.ara:
+            self._add(Turn(False, "Hi! This is the **Future Electronics** demo menu. There is no **NXP Ara240** module "
+                                  "on this board, so the AI assistant is off.\n\nYou can start the demos with the "
+                                  "buttons, or type a clear request: *what demos are available*, *run Future Beets*, "
+                                  "*are the demos up to date?* The *weather*, the *latest news*, *stock prices* and "
+                                  "*pairing a game controller* work too."))
+            return
         t = Turn(False, "Hi! I'm the **Future Electronics** demo assistant. I'm Qwen2.5-7B-Instruct running on "
                         "the **NXP Ara240** NPU on this i.MX95 board, with no cloud involved.\n\nAsk me "
                         "*what demos are available*, *are the demos up to date?* or *run Future Beets*. "
@@ -1149,7 +1248,7 @@ class AgentWindow(QWidget):
                     if d["state"] in ("running", "starting"):
                         row.addWidget(_button("Stop", lambda _=False, i=d["id"]: self.direct("stop_demo", {"demo": i}),
                                               "danger"))
-                    else:
+                    elif d["state"] != NEEDS_ARA:
                         row.addWidget(_button("Run", lambda _=False, i=d["id"]: self.direct("run_demo", {"demo": i}),
                                               "primary"))
                 v.addLayout(row)
@@ -1191,9 +1290,12 @@ class AgentWindow(QWidget):
             v.addWidget(_label(c["details"]))
             if c.get("how"):
                 v.addWidget(_label(c["how"], "small"))
-            if c.get("installed") and c.get("state") not in ("running", "starting"):
+            if c.get("installed") and c.get("state") not in ("running", "starting", NEEDS_ARA):
                 row = QHBoxLayout()
                 row.addStretch(1)
+                extra = self._option_buttons(self.reg.demos.get(c["id"], {}))
+                if extra:
+                    v.addWidget(extra)
                 row.addWidget(_button(f"Run {c['title']}",
                                       lambda _=False, i=c["id"]: self.direct("run_demo", {"demo": i}), "primary"))
                 v.addLayout(row)
@@ -1468,7 +1570,10 @@ class AgentWindow(QWidget):
             t["ver"].setText(d["installed"] or "")
             active = d["state"] in ("running", "starting")
             t["run"].setVisible(bool(d["installed"]) and not active)
+            t["run"].setEnabled(d["state"] != NEEDS_ARA)
             t["stop"].setVisible(active)
+            if t["extra"]:     # also while it runs: it is restarted with the option
+                t["extra"].setVisible(bool(d["installed"]))
             t["url"].setVisible(bool(d.get("url")) and active)
             if d.get("url"):
                 t["url"].setText(f"Dashboard: **{d['url']}**")

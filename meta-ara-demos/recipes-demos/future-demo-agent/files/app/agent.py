@@ -29,6 +29,7 @@ from bluetooth import PAIRING_HELP, Bluetooth, BluetoothError
 from knowledge import Knowledge
 from llm_client import MAX_PROMPT_TOKENS, LLMError
 from news import News, NewsError, topic_of
+from registry import NEEDS_ARA
 from stocks import Stocks, StockError
 from weather import Weather, WeatherError
 
@@ -164,8 +165,12 @@ class Tools:
                          + (f" | options: {', '.join(d['options'])}" if d["options"] and d["installed"] else ""))
             md.append(f"- **{d['title']}** ({ver}, {d['state']}): {d['summary']}")
         n = sum(1 for d in st if d["installed"])
-        lead = (f"There {'is' if n == 1 else 'are'} {n} Ara240 demo{'s' if n != 1 else ''} on this board."
+        lead = (f"There {'is' if n == 1 else 'are'} {n} {'Ara240 ' if self.reg.ara else ''}demo"
+                f"{'s' if n != 1 else ''} on this board."
                 if st else "I don't know of any demos yet.")
+        off = sum(1 for d in st if d["state"] == NEEDS_ARA)
+        if off:
+            lead += f" {off} of them need{'s' if off == 1 else ''} an Ara240 module, which isn't connected."
         return ToolResult("list_demos", {}, "\n".join(lines) or "no demos", {"type": "demos", "demos": st},
                           lead, lead + "\n\n" + "\n".join(md))
 
@@ -703,7 +708,10 @@ class Agent:
                 lead = self._stock_reply(text, r) or r.lead
                 emit("text", lead)
                 return lead
-            msg = ("The AI model isn't ready yet (it may still be loading onto the Ara240). Meanwhile I can "
+            why = ("The AI model isn't ready yet (it may still be loading onto the Ara240). Meanwhile I can "
+                   if self.reg.ara else
+                   "I can't answer that: the AI model needs an Ara240 module, and this board has none. I can ")
+            msg = (why +
                    "tell you which demos are available, check for updates, start or stop a demo by name, "
                    "or give you the weather, the news and stock prices.")
             emit("text", msg)

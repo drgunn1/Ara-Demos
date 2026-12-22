@@ -25,6 +25,7 @@ Verify overlays without a screen:
   python3 weed_demo.py ... --out-dir /tmp/frames videos/01_*.mp4
 """
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -47,7 +48,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from decode import NAMES, decode, fit_region, qparams_from_ioparams, tflite_io  # noqa: E402
+from decode import NAMES, decode, fit_region, flip_into, qparams_from_ioparams, tflite_io  # noqa: E402
 import gstfast  # noqa: E402
 import sources  # noqa: E402
 
@@ -92,7 +93,7 @@ class Demo:
         # NPU: NXP Ara240 (model.dvm + ioparams.json) or the i.MX95's eIQ Neutron (int8 .tflite)
         self.backend = "neutron" if a.model.endswith(".tflite") else "ara2"
         if self.backend == "neutron":
-            self.qp, in_q, in_shape = tflite_io(a.model)
+            self.qp, in_q, in_shape, in_u8 = tflite_io(a.model)
         else:
             self.qp = qparams_from_ioparams(a.ioparams)
         self.conf = (a.beet_conf, a.weed_conf)
@@ -152,13 +153,19 @@ class Demo:
             lut = np.round(x / inp["inputQn"]) + inp["inputOffset"]
             size = inp["size"]
         # a model compiled for uint8 input takes the G2D's pixels as they are (no table)
-        self.raw_in = self.backend != "neutron" and not inp["isSigned"]
-        if self.raw_in:
+        self.raw_in = in_u8 if self.backend == "neutron" else not inp["isSigned"]
+        if self.raw_in and self.backend == "neutron":
+            if not (lut == np.arange(256)).all():
+                raise SystemExit(f"{a.model}: uint8 input needs scale 1/255 and zero point 0")
+            self.lut = np.arange(256, dtype=np.uint8)
+        elif self.raw_in:
             if (inp["inputQn"], inp["inputOffset"]) != (1.0, 0):
                 raise SystemExit(f"{a.ioparams}: unsigned input needs scale 1 and offset 0")
             self.lut = np.arange(256, dtype=np.uint8)
         else:
             self.lut = np.clip(lut, -128, 127).astype(np.int8).view(np.uint8)
+        # the usual int8 input, q = x - 128: only the top bit changes, no table needed (flip_into)
+        self.flip = bool((self.lut == (np.arange(256) ^ 0x80)).all())
         # model input: [1, 3, H, W] (planar, the host splits RGB) or [1, H, W, 3] (interleaved: the
         # model's first layer transposes on the NPU, so the host only quantises the G2D's RGB rows)
         self.hwc = size[-1] == 3 and size[1] != 3
@@ -615,12 +622,17 @@ class Demo:
         full = (w, h) == (self.in_w, self.in_h)
         with gstfast.mapped(buf) as x:
             rgb = x[: h * stride].reshape(h, stride)[:, : w * 3].reshape(h, w, 3)
-            if self.hwc and full:  # one pass: quantise straight into the NPU frame
+            if self.hwc and self.raw_in:  # uint8 model, letterboxed: the pixels as they are
+                frame[self.pad_y : self.pad_y + h, self.pad_x : self.pad_x + w] = rgb
+                q = None
+            elif self.hwc and self.flip and flip_into(rgb, frame[self.pad_y : self.pad_y + h, self.pad_x : self.pad_x + w]):
+                q = None  # done, letterboxed or not
+            elif self.hwc and full:  # one pass: quantise straight into the NPU frame
                 cv2.LUT(rgb, self.lut, dst=frame)
             else:
                 q = cv2.LUT(rgb, self.lut)
         if self.hwc:
-            if not full:
+            if not full and q is not None:
                 frame[self.pad_y : self.pad_y + h, self.pad_x : self.pad_x + w] = q
         elif full:
             cv2.split(q, [frame[0], frame[1], frame[2]])
@@ -1068,18 +1080,26 @@ class NeutronStream:
         except ImportError:
             from ai_edge_litert.interpreter import Interpreter, load_delegate
         self.demo, self.i = demo, i
+        # Loading needs the Neutron driver's lock for itself, inference shares it: with several videos'
+        # processes keeping the NPU busy, the last one could wait for ever to load. So a stream holds
+        # this gate (a lock on the model file) while it loads, and the others pause before their next run
+        self.gate = open(demo.a.model, "rb")
+        fcntl.flock(self.gate, fcntl.LOCK_EX)
         self.it = Interpreter(model_path=demo.a.model, experimental_delegates=[load_delegate(NEUTRON_DELEGATE)],
                               num_threads=NEUTRON_THREADS)
         self.it.allocate_tensors()
         self.inp = self.it.get_input_details()[0]["index"]
         idx = {o["name"]: o["index"] for o in self.it.get_output_details()}
         self.outs = [idx[f"{b}{k}"] for b in ("box", "cls", "kpt") for k in range(3)]  # decode() order
+        self.it.invoke()  # the first run belongs to the loading too
+        fcntl.flock(self.gate, fcntl.LOCK_UN)
         self.job = None
         self.cv = threading.Condition()
         threading.Thread(target=self.run, daemon=True, name=f"neutron{i}").start()
 
     def push(self, frame, seq, gen):
-        """Run frame (a ring frame, uint8 view of the int8 input) as frame number seq."""
+        """Run frame as frame number seq: a ring frame (uint8 view of the input) or, for a
+        uint8-input model, the G2D's sample itself (raw_in)."""
         with self.cv:
             self.job = (frame, seq, gen)
             self.cv.notify()
@@ -1091,7 +1111,14 @@ class NeutronStream:
                 while self.job is None:
                     self.cv.wait()
                 (frame, seq, gen), self.job = self.job, None
-            self.it.set_tensor(self.inp, frame.view(np.int8)[None])  # copies: the ring frame is free again
+            if not isinstance(frame, np.ndarray):  # the G2D's pixels as they are
+                with gstfast.mapped(frame.get_buffer()) as x:
+                    self.it.set_tensor(self.inp, x[: d.in_h * d.in_w * 3].reshape(1, d.in_h, d.in_w, 3))
+                frame = None  # copied: the G2D may have its buffer back
+            else:  # copies: the ring frame is free again
+                self.it.set_tensor(self.inp, (frame if d.raw_in else frame.view(np.int8))[None])
+            fcntl.flock(self.gate, fcntl.LOCK_SH)  # waits while another stream loads
+            fcntl.flock(self.gate, fcntl.LOCK_UN)
             t0 = time.perf_counter()
             self.it.invoke()
             d.inf_ms = 0.9 * d.inf_ms + 0.1 * (time.perf_counter() - t0) * 1000

@@ -45,12 +45,25 @@ def _load_c():
         lib.fbdec_new.restype = C.c_void_p
         lib.fbdec_new.argtypes = [C.c_int, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p, C.c_float, C.c_int]
         lib.fbdec_run.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p]
+        lib.fbpre_flip.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_size_t, C.c_int]
+        lib.fbpre_flip.restype = None
         return lib
     except (OSError, AttributeError):
         return None
 
 
 _clib = _load_c()
+
+
+def flip_into(src, dst):
+    """dst = src ^ 0x80 for (rows, columns, 3) uint8 arrays (fbpre.c). False: no C library, dst untouched."""
+    if _clib is None:
+        return False
+    s, d = src.__array_interface__["data"][0], dst.__array_interface__["data"][0]
+    _clib.fbpre_flip(s, src.strides[0], d, dst.strides[0], src.shape[1] * src.shape[2], src.shape[0])
+    return True
+
+
 _cctx = {}
 
 
@@ -258,8 +271,8 @@ def qparams_from_ioparams(path):
 
 
 def tflite_io(path):
-    """For an int8 TFLite model (the i.MX95 Neutron build): output qparams in decode() order,
-    input (scale, zero_point) and input shape. x = (q - zero_point) * scale, as for the Ara240."""
+    """For a quantised TFLite model (the i.MX95 Neutron build): output qparams in decode() order,
+    input (scale, zero_point), input shape and whether the input is uint8 (else int8). x = (q - zero_point) * scale, as for the Ara240."""
     try:
         from tflite_runtime.interpreter import Interpreter
     except ImportError:
@@ -268,7 +281,7 @@ def tflite_io(path):
     m = {o["name"]: o["quantization"] for o in it.get_output_details()}
     names = [f"{b}{i}" for b in ("box", "cls", "kpt") for i in range(len(STRIDES))]
     inp = it.get_input_details()[0]
-    return [tuple(m[n]) for n in names], tuple(inp["quantization"]), [int(v) for v in inp["shape"]]
+    return [tuple(m[n]) for n in names], tuple(inp["quantization"]), [int(v) for v in inp["shape"]], inp["dtype"] is np.uint8
 
 
 def preprocess(path, imgsz=1024):

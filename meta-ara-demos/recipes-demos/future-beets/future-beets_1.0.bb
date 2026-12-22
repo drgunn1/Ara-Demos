@@ -8,7 +8,7 @@ Neutron NPU instead."
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r3"
+PR = "r4"
 
 # The application (see LICENSE.txt). The model and the video clips are their own recipes
 # (future-beets-model, future-beets-videos), so a code update doesn't download them again.
@@ -27,7 +27,8 @@ inherit systemd pkgconfig
 
 # libfbov.so (app/fbov.c): draws the detection boxes on a C thread, for gdkpixbufoverlay or as
 # overlay composition meta that the G2D blends
-# libfbdecode.so (app/fbdecode.c): decodes the NPU outputs, for decode.py (which does it in Python without it)
+# libfbdecode.so (app/fbdecode.c): decodes the NPU outputs, for decode.py (which does it in Python without it),
+# and converts pixels to int8 for models without a uint8 input (app/fbpre.c)
 DEPENDS = "cairo glib-2.0 gdk-pixbuf gstreamer1.0 gstreamer1.0-plugins-base"
 
 # where everything lives on the target; run_demo_qt.sh works relative to its own folder
@@ -38,7 +39,7 @@ do_configure[noexec] = "1"
 do_compile() {
     ${CC} ${CFLAGS} ${LDFLAGS} -shared -fPIC -o ${B}/libfbov.so ${S}/app/fbov.c \
         $(pkg-config --cflags --libs cairo gobject-2.0 gdk-pixbuf-2.0 gstreamer-1.0 gstreamer-video-1.0)
-    ${CC} ${CFLAGS} -O3 ${LDFLAGS} -shared -fPIC -o ${B}/libfbdecode.so ${S}/app/fbdecode.c -lm
+    ${CC} ${CFLAGS} -O3 ${LDFLAGS} -shared -fPIC -o ${B}/libfbdecode.so ${S}/app/fbdecode.c ${S}/app/fbpre.c -lm
 }
 
 do_install() {

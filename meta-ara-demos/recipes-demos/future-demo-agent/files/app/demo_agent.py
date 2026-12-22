@@ -17,6 +17,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ara  # noqa: E402
 from agent import Agent  # noqa: E402
 from llm_client import Connector  # noqa: E402
 from registry import Registry  # noqa: E402
@@ -47,12 +48,12 @@ def _print_card(c):
 
 
 def cli(agent, conn, questions=None):
-    state = conn.model_state(timeout=20)
+    state = conn.model_state(timeout=20) if agent.reg.ara else "no Ara240 module"
     if state == "absent":
         conn.request_load()
     if state not in ("ready", "busy"):
         print(f"[model: {state}; clear requests still work without it]")
-    agent.llm_ready = lambda: conn.model_state(timeout=20) in ("ready", "busy")
+    agent.llm_ready = lambda: agent.reg.ara and conn.model_state(timeout=20) in ("ready", "busy")
 
     def emit(kind, data):
         if kind == "text":
@@ -97,7 +98,9 @@ def main():
     ap.add_argument("--shot-after", type=float, default=8.0)
     a = ap.parse_args()
 
-    reg = Registry()
+    reg = Registry(ara=ara.present())
+    if not reg.ara:
+        print("[agent] no Ara240 module found: starting without the AI model", flush=True)
     conn = Connector()
     agent = Agent(reg, conn)
     if a.list_manifests:

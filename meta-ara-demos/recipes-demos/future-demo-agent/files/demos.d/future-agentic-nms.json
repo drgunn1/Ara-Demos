@@ -63,5 +63,6 @@
       "Starting the web dashboard…"
     ]
   ],
-  "order": 20
+  "order": 20,
+  "needs_ara": true
 }

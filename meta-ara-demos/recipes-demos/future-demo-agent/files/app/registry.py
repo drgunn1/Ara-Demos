@@ -17,6 +17,8 @@ Manifest fields (all but id and title optional):
   command, environment, default_args, options
                    gui demos: the command, its environment, argument groups used unless an
                    option sets the same flag, and named options ({"windowed": ["--windowed"]})
+  run_buttons      [[label, option], ...]: more start buttons on the demo's tile, one per named option;
+                   run_buttons_title is the text before them
   service          the demo's own systemd unit (started for web/service demos; for gui demos
                    only looked at, to know whether the demo is already running)
   stop_also        more units to stop with the demo
@@ -28,6 +30,9 @@ Manifest fields (all but id and title optional):
   conflicts        ids of demos to stop before this one starts
   uses_model       true: it sends requests to the eIQ AAF Connector too (the agent doesn't
                    send background ones while it runs)
+  needs_ara        true: it can't run without an Ara240 module, so it isn't started on a board without one
+  ara_options      options that need the Ara240 (refused without one)
+  summary_no_ara   the summary shown on a board without an Ara240
   hidden           true: not offered as a demo (the agent itself), still checked for updates
   controller       "bluetooth": a game played with a game controller; before starting it the agent
                    offers to bring up Bluetooth and pair a wireless controller (agent.py)
@@ -57,6 +62,7 @@ DEMO_DIRS = [d for d in os.environ.get("AGENT_DEMO_DIRS", "").split(":") if d] o
     "/etc/ara-demos/demos.d",                  # local additions
 ]
 UNIT_PREFIX = "demo-agent-"
+NEEDS_ARA = "needs Ara240"     # state of a demo that can't run on this board
 
 try:  # package ara-demos-update: the signed apt feed the demos update from
     import ara_demos_update as updater
@@ -96,8 +102,9 @@ def board_ip():
 
 
 class Registry:
-    def __init__(self, dirs=None, runner=None, updater_module=updater):
+    def __init__(self, dirs=None, runner=None, updater_module=updater, ara=True):
         self.dirs = dirs or DEMO_DIRS
+        self.ara = ara          # False: no Ara240 module on this board (ara.py)
         self.run_cmd = runner or _default_runner
         self.updater = updater_module
         self.demos = {}
@@ -122,6 +129,11 @@ class Registry:
                 m.setdefault("aliases", [])
                 m.setdefault("options", {})
                 m.setdefault("order", 50)
+                if not self.ara:
+                    s = m.get("summary", "")
+                    m["summary"] = m.get("summary_no_ara") or (
+                        s + " (The part on the Ara240 is off without the module.)"
+                        if "Ara240" in s and not m.get("needs_ara") else s)
                 demos[m["id"]] = m
         self.demos = dict(sorted(demos.items(), key=lambda kv: (kv[1]["order"], kv[0])))
 
@@ -247,15 +259,22 @@ class Registry:
         out = []
         for m in demos:
             v = self.version(m, vers)
+            state = self.run_state(m) if v else "not installed"
+            if v and self.blocked(m) and state not in ("running", "starting"):
+                state = NEEDS_ARA
             out.append({"id": m["id"], "title": m["title"], "summary": m.get("summary", ""),
                         "kind": m["kind"], "installed": v,
-                        "state": self.run_state(m) if v else "not installed",
+                        "state": state,
                         "url": self.url(m) if v else None,
                         "options": sorted(m["options"])})
         return out
 
     def missing_requirements(self, m):
         return [r for r in m.get("requires_files", []) if not os.path.exists(r["path"])]
+
+    def blocked(self, m):
+        """It needs an Ara240 and this board has none."""
+        return bool(m.get("needs_ara")) and not self.ara
 
     # ------------------------------------------------------------ start / stop
     def _args(self, m, options):
@@ -284,6 +303,11 @@ class Registry:
             return {"ok": False, "state": "not installed",
                     "message": f"{title} is not installed on this board "
                                f"(package {m['main_package']}).", "id": m["id"]}
+        wants = [o for o in options or [] if str(o).lower().strip().lstrip("-") in m.get("ara_options", [])]
+        if self.blocked(m) or (wants and not self.ara):
+            return {"ok": False, "state": NEEDS_ARA, "id": m["id"],
+                    "message": f"{title} needs an NXP Ara240 module{' for that' if wants else ''}, "
+                               "and this board doesn't have one."}
         missing = self.missing_requirements(m)
         if missing:
             return {"ok": False, "state": "not ready", "id": m["id"],

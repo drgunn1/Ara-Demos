@@ -9,7 +9,7 @@ BSP imx-yocto-bsp 6.18.37-2.1.0, Yocto "wrynose", DISTRO fsl-imx-xwayland).
 |---|---|---|
 | `future-beets` | `future-beets` | "Future Beets the Weeds": Qt demo that finds sugar beets and weeds and aims a laser at each weed |
 | `future-beets-model` | `future-beets-model` | its Ara240 model (17.6 MB) |
-| `future-beets-neutron-model` | `future-beets-neutron-model` | the same model for the i.MX95's eIQ Neutron NPU (10 MB), for `future-beets --neutron` |
+| `future-beets-neutron-model` | `future-beets-neutron-model` | two models for the i.MX95's eIQ Neutron NPU, fast and accurate (30 MB with the older one that the Hailo demo uses), for `future-beets --neutron` |
 | `future-beets-videos` | `future-beets-videos` | its video clips (58 MB) |
 | `future-depth` | `future-depth` | "Future Depth": Qt demo that shows a camera next to a live depth map (Meta DINOv3 on the Ara240) |
 | `future-depth-model` | `future-depth-model` | its Ara240 model (140 MB) |
@@ -58,12 +58,14 @@ future-beets --headless              # inference and statistics only, no video o
 future-beets --clips 2               # two videos side by side (--clips 4: 2x2 mosaic; --quad = --clips 4)
 future-beets --clips 2 --video 1=camera --video 2=all   # a camera next to the clips
 future-beets --npu ara240            # no NPU question: the Ara240 (--npu neutron or --neutron: Neutron)
+future-beets --neutron --neutron-model accurate   # Neutron, accurate model (default: fast)
 systemctl enable --now future-beets  # start now and at every boot
 ```
 
-At start-up a dialog asks which NPU runs the model: the NXP Ara240 or the i.MX95's eIQ
-Neutron NPU (Enter picks the Ara240, Esc quits). `--npu ara240`, `--npu neutron` (`--neutron`)
-skip it. `future-beets.service` (start at boot) uses `--npu ara240`, so it does not wait for an
+At start-up a dialog asks which NPU and model to use: the NXP Ara240, or the i.MX95's eIQ Neutron NPU with
+the fast or the accurate model (Enter picks the first one the board can run, Esc quits). `--npu ara240`,
+`--npu neutron` (`--neutron`) and `--npu auto` (the Ara240 if the board has one, else Neutron) skip it.
+The panel's **NPU / model** list changes it while the demo runs: the app restarts with the same videos. `future-beets.service` (start at boot) uses `--npu ara240`, so it does not wait for an
 answer; for Neutron at boot, change its `ExecStart` to `--npu neutron`.
 
 The app draws its own arrow pointer, with its hotspot on the tip (the image's top-left pixel).
@@ -132,28 +134,32 @@ which about 34 ms is the frame crossing USB.
 
 ### Future Beets on the i.MX95's Neutron NPU (`--neutron`)
 
-`future-beets-neutron-model` (`neutron576/model.tflite`) is the same model quantised to int8 and
-compiled for the i.MX95 with the eIQ Neutron SDK: `onnx2tflite`, then `tflite-profiler` and
-`tflite-quantizer` with 100 calibration frames (softmax kept in float), then `neutron-compiler
---target imx95`. 86% of the operators run on Neutron; the attention block's softmax and matrix
-products run on the A55 cores (XNNPACK, 2 threads). Each stream is a TFLite interpreter with NXP's
-Neutron delegate on a thread of its own (`NeutronStream` in `weed_demo.py`), not an NNStreamer
-`tensor_filter`: its TFLite filter takes one delegate, and without XNNPACK the CPU part took 115 ms
-a frame instead of about 70. Use the SDK version that matches the BSP's Neutron runtime
-(`LF_6.18.37_2.1.0`: 3.2.1); this model is from 3.2.3, which runs with a "Microcode version
-mismatch" warning; 3.3.x models hang on this BSP.
+`future-beets-neutron-model` holds two models, picked in the start-up dialog, in the panel's **NPU / model**
+list or with `--neutron-model fast|accurate`:
 
-Measured on the FRDM-IMX95-PRO (frame → aim point, video at 60 fps):
+| Model | File in `neutron576/` | Input | Inferences/s | Frame → aim | mAP50 | Sugar beet P / R | Weed P / R |
+|---|---|---|---|---|---|---|---|
+| fast | `fast_768x448.tflite` | 768×448 | 60 | about 30 ms | 0.867 | 0.96 / 0.87 | 0.86 / 0.65 |
+| accurate | `accurate_1024x576.tflite` | 1024×576 | 34 | about 70 ms | 0.881 | 0.96 / 0.89 | 0.83 / 0.72 |
 
-| Videos | Inferences/s per video, Neutron | Ara240 |
-|---|---|---|
-| 1 | about 21 (about 120 ms) | about 55 (about 40 ms) |
-| 2 | about 10 | about 30 |
-| 4 | about 5 (about 245 ms) | 13-16 (about 140 ms) |
+Speed: FRDM-IMX95-PRO, one 60 fps video, two frames in flight. Quality: the quantised models on the 772 PhenoBench
+validation images (confidence 0.55, IoU 0.5). Several videos share the NPU, inferences/s per video: two videos, fast
+30 and accurate 17; four videos, fast 14 and accurate 8.
 
-Detection quality on 60 PhenoBench validation images (confidence 0.55, IoU 0.5): sugar beet
-precision 0.90 / recall 0.91 and weed 0.81 / 0.70 on Neutron, against 0.90 / 0.91 and 0.78 / 0.74
-for the float model.
+Both are YOLO11s-pose with ReLU instead of SiLU and C3k2 instead of the attention block, fine-tuned for 40 epochs,
+so the whole network runs on Neutron. They are made with the eIQ Neutron SDK 3.2.3: `onnx2tflite`, then
+`tflite-profiler` and `tflite-quantizer` with 100 calibration frames, a uint8 -> int8 conversion in front that Neutron
+runs (so the CPU doesn't convert the pixels), then `neutron-compiler --target imx95`. Use the SDK version that matches
+the BSP's Neutron runtime (`LF_6.18.37_2.1.0`: 3.2.1); 3.2.3 models run with a "Microcode version mismatch" warning,
+3.3.x models hang on this runtime (they need their own SDK's driver, firmware and delegate).
+
+`neutron576/model.tflite` is the earlier model (int8 input, SiLU and attention, about 21 inferences/s), kept for
+`future-beets-hailo`, which uses it.
+
+Each stream is a TFLite interpreter with NXP's Neutron delegate on a thread of its own (`NeutronStream` in
+`weed_demo.py`), not an NNStreamer `tensor_filter`. Loading a model needs the Neutron driver's lock
+(`/run/lock/neutron.lock`) for itself, while inference shares it: with four videos' processes keeping the NPU busy
+the last one could wait for ever, so a stream that loads makes the others pause (a lock on the model file).
 
 ## Future Depth
 
@@ -277,8 +283,14 @@ the Python standard library and PySide6 from the image: nothing is downloaded wi
 the model isn't on the board yet, the window offers to download it (`ara2-fetch-models`, about
 10.5 GB; `bacnet-demo-setup` does the same).
 
+Without an Ara240 on the board (`ara.py` looks for it on PCIe and USB at start-up) the agent first shows a
+message that the module is needed for the full demo experience (it closes by itself after 30 s), then runs without
+the AI model: the buttons, clear requests, weather, news, stocks and controller pairing work. Demos whose manifest
+has `"needs_ara": true` can't be started, and Future Beets runs on the Neutron NPU. `AGENT_ARA=0` in
+`/etc/default/future-demo-agent` tries this mode on a board that has the module.
+
 Tools the model can call: `list_demos`, `demo_info`, `check_updates`, `run_demo` (with an option
-such as `neutron`, `windowed`, `quad`, `headless`), `stop_demo` and `install_updates` (it only
+such as `neutron-fast`, `neutron-accurate`, `windowed`, `quad`, `headless`), `stop_demo` and `install_updates` (it only
 offers: the install starts after a tap on **Install now**, through `ara_demos_update`).
 
 The connector allows only about 2047 tokens of prompt for this model, and a 7B model sometimes

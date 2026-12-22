@@ -1,8 +1,8 @@
-SUMMARY = "Future Beets the Weeds: YOLO11s-pose model compiled for the i.MX95's eIQ Neutron NPU"
-DESCRIPTION = "The future-beets model (YOLO11s-pose, 1024x576, interleaved-RGB input) quantised to int8 \
-(softmax kept in float) and compiled for the i.MX95 with the eIQ Neutron SDK 3.2.3, for \
-'future-beets --neutron'. Run by TensorFlow Lite with NXP's Neutron delegate; the attention \
-block's softmax and matrix products stay on the A55 cores."
+SUMMARY = "Future Beets the Weeds: YOLO11s-pose models compiled for the i.MX95's eIQ Neutron NPU"
+DESCRIPTION = "Two YOLO11s-pose models for 'future-beets --neutron', with ReLU and without the attention block, so \
+that they run wholly on the i.MX95's Neutron NPU: fast (768x448, about 60 inferences/s) and accurate (1024x576, \
+about 34). uint8 RGB input, compiled with the eIQ Neutron SDK 3.2.3, run by TensorFlow Lite with NXP's Neutron \
+delegate. Also the earlier int8-input model (model.tflite), which the future-beets-hailo packages use."
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 
@@ -14,10 +14,16 @@ LIC_FILES_CHKSUM = " \
 "
 
 # Made from the ONNX model with the SDK's flow: onnx2tflite -> tflite-profiler (100 calibration
-# frames) -> tflite-quantizer --quantize-operator-types-except SOFTMAX -> neutron-compiler --target imx95.
+# frames) -> tflite-quantizer -> a QUANTIZE (uint8 -> int8) put in
+# front, which Neutron runs, so the model takes the G2D's pixels as they are -> neutron-compiler --target imx95.
 # The BSP's Neutron runtime is 3.2.1; a 3.2.3 model runs with a "Microcode version mismatch" warning
-# (3.3.x models hang). Recompile with the matching SDK when the BSP's runtime changes.
-SRC_URI = "file://neutron/model.tflite"
+# (3.3.x models hang on it: they need the driver, firmware and delegate of their own SDK). Recompile with the matching SDK when the BSP's runtime changes.
+PR = "r1"
+SRC_URI = " \
+    file://neutron/fast_768x448.tflite \
+    file://neutron/accurate_1024x576.tflite \
+    file://neutron/model.tflite \
+"
 S = "${UNPACKDIR}"
 
 inherit allarch
@@ -29,7 +35,7 @@ do_compile[noexec] = "1"
 
 do_install() {
     install -d ${D}${APPDIR}/neutron576
-    install -m 0644 ${S}/neutron/model.tflite ${D}${APPDIR}/neutron576/
+    install -m 0644 ${S}/neutron/*.tflite ${D}${APPDIR}/neutron576/
 }
 
 FILES:${PN} = "${APPDIR}/neutron576"
