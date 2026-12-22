@@ -20,6 +20,8 @@ Self-test against Ultralytics:
   python decode.py --onnx model/sugarbeet_weed_pose_raw.onnx --weights runs/sugarbeet_weed_pose/weights/best.pt --image <png>
 """
 import argparse
+import ctypes as C
+import os
 
 import cv2
 import numpy as np
@@ -34,6 +36,53 @@ _BINS1 = _BINS.reshape(-1)
 _cache = {}
 
 
+def _load_c():
+    """libfbdecode.so (fbdecode.c): decode() for 8-bit outputs in C. None: not there, Python does it."""
+    if os.environ.get("FB_PY_DECODE") == "1":
+        return None
+    try:  # PyDLL: called with the GIL held, a call is far shorter than a wait to get the GIL back
+        lib = C.PyDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "libfbdecode.so"))
+        lib.fbdec_new.restype = C.c_void_p
+        lib.fbdec_new.argtypes = [C.c_int, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p, C.c_float, C.c_int]
+        lib.fbdec_run.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p]
+        return lib
+    except (OSError, AttributeError):
+        return None
+
+
+_clib = _load_c()
+_cctx = {}
+
+
+def _decode_c(outs, conf, qparams, iou, max_det, nhwc):
+    """_decode_int8() in C (same detections, see fbdecode.c); None if it can't take these arrays."""
+    dtype = outs[0].dtype
+    ck = conf if isinstance(conf, (tuple, float)) else tuple(np.ravel(conf).tolist())
+    key = (ck, id(qparams), outs[0].shape, dtype, nhwc, iou, max_det)
+    ctx = _cctx.get(key)
+    if ctx is None:
+        n = len(STRIDES)
+        cf = np.broadcast_to(np.asarray(conf, np.float32), (NC,)).copy()
+        (thr,) = _consts(cf, qparams, tuple(o.shape for o in outs))
+        hw = np.array([o.shape[1:3] if nhwc else o.shape[2:4] for o in outs[n: 2 * n]], np.int32)
+        qp, th = np.array(qparams, np.float64), np.array(thr, np.int32)
+        ptr = _clib.fbdec_new(int(dtype == np.uint8), int(nhwc), hw.ctypes.data, qp.ctypes.data, th.ctypes.data,
+                              cf.ctypes.data, iou, max_det)
+        if not ptr:
+            return None
+        ctx = _cctx[key] = (ptr, qparams)  # qparams: kept, so its id() stays its own
+    if not all(o.flags.c_contiguous for o in outs):
+        return None
+    rows = np.empty((max_det, 9), np.float32)
+    k = _clib.fbdec_run(ctx[0], (C.c_void_p * 9)(*[o.__array_interface__["data"][0] for o in outs]), rows.ctypes.data)
+    if k < 0:
+        return None
+    rows = rows[:k].tolist()
+    for r in rows:
+        r[5] = int(r[5])
+    return [tuple(r) for r in rows]
+
+
 def _sigmoid(x):
     return 1.0 / (1.0 + np.exp(-x))
 
@@ -44,6 +93,10 @@ def _deq(a, qp):
 
 def decode(outs, conf=DEFAULT_CONF, iou=0.7, max_det=300, qparams=None):
     if qparams is not None and all(o.dtype == np.int8 for o in outs):
+        if _clib is not None:
+            r = _decode_c(outs, conf, qparams, iou, max_det, False)
+            if r is not None:
+                return r
         return _decode_int8(outs, conf, qparams, iou, max_det)
     n = len(STRIDES)
     conf = np.broadcast_to(np.asarray(conf, np.float32), (NC,))

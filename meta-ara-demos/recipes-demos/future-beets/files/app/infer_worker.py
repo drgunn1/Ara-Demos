@@ -34,7 +34,7 @@ from weed_demo import GLib, Gst, gstfast  # noqa: E402
 class Worker(weed_demo.Demo):
     def __init__(self, a):
         super().__init__(a)
-        self.streams = 1  # four of these keep the NPU busy; more in flight only queue longer
+        self.streams = a.streams  # frames in flight (the app decides: weed_demo_qt.auto_frames, or the panel)
         self.lazy_pre = True  # prepare a frame only when the NPU can take it
         self.out_lock = threading.Lock()
         self.src_pipe = None
@@ -123,8 +123,9 @@ def main():
     ap.add_argument("--beet-conf", type=float, default=0.55)
     ap.add_argument("--scales", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "video_scales.json"))
     ap.add_argument("--cv-threads", type=int, default=1, help="OpenCV threads for the int8 conversion")
+    ap.add_argument("--streams", type=int, default=1, help="frames in flight to the NPU")
     a = ap.parse_args()
-    a.videos, a.streams, a.loop, a.out_dir, a.headless = [], 1, True, None, True
+    a.videos, a.loop, a.out_dir, a.headless = [], True, None, True
     Gst.init(None)
     cv2.setNumThreads(a.cv_threads)
     w = Worker(a)

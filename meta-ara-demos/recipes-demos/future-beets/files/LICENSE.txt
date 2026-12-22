@@ -12,7 +12,8 @@ This package has three parts with different licences.
    is included only for this demonstration.
 
 2. Model (package future-beets-model)
-   ara576hwc/: YOLO11s-pose weights fine-tuned for 1024x576 input and compiled
+   ara576hwc_u8/ (uint8 input, the default) and ara576hwc/ (int8 input):
+   YOLO11s-pose weights fine-tuned for 1024x576 input and compiled
    for the NXP Ara240 with the Ara SDK r3.0 (interleaved RGB input).
    - Trained with Ultralytics YOLO11, which is licensed under AGPL-3.0
      (https://github.com/ultralytics/ultralytics). Models trained with it are

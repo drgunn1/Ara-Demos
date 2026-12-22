@@ -151,7 +151,14 @@ class Demo:
             inp = json.load(open(a.ioparams))["inputs"]["input_list"][0]
             lut = np.round(x / inp["inputQn"]) + inp["inputOffset"]
             size = inp["size"]
-        self.lut = np.clip(lut, -128, 127).astype(np.int8).view(np.uint8)
+        # a model compiled for uint8 input takes the G2D's pixels as they are (no table)
+        self.raw_in = self.backend != "neutron" and not inp["isSigned"]
+        if self.raw_in:
+            if (inp["inputQn"], inp["inputOffset"]) != (1.0, 0):
+                raise SystemExit(f"{a.ioparams}: unsigned input needs scale 1 and offset 0")
+            self.lut = np.arange(256, dtype=np.uint8)
+        else:
+            self.lut = np.clip(lut, -128, 127).astype(np.int8).view(np.uint8)
         # model input: [1, 3, H, W] (planar, the host splits RGB) or [1, H, W, 3] (interleaved: the
         # model's first layer transposes on the NPU, so the host only quantises the G2D's RGB rows)
         self.hwc = size[-1] == 3 and size[1] != 3
@@ -191,7 +198,7 @@ class Demo:
             return ""
         nn = f"framework=ara2 model={self.a.model}"
         dims = f"3:{self.in_w}:{self.in_h}:1" if self.hwc else f"{self.in_w}:{self.in_h}:3:1"  # innermost first
-        tensor_caps = f"other/tensors,num_tensors=1,format=static,dimensions={dims},types=int8,framerate=0/1"
+        tensor_caps = f"other/tensors,num_tensors=1,format=static,dimensions={dims},types={'uint8' if self.raw_in else 'int8'},framerate=0/1"
         return "".join(
             f'appsrc name=src{i} is-live=true format=time caps="{tensor_caps}" ! '
             f"tensor_filter name=nn{i} {nn} latency=1 ! "
@@ -596,6 +603,12 @@ class Demo:
         t0 = time.perf_counter()
         h, w = self.fit_h, self.fit_w
         stride = (w * 3 + 3) & ~3  # GStreamer RGB rows are 4-byte aligned
+        if self.raw_in and self.hwc and (w, h) == (self.in_w, self.in_h) and stride == w * 3:
+            # the frame is already what the model wants: hand the G2D's buffer on (the sample keeps
+            # it alive while it waits); reading it on the CPU costs ~10 ms, it is a DMA buffer
+            self.pre_ms = 0.9 * self.pre_ms + 0.1 * (time.perf_counter() - t0) * 1000
+            st["pre"] = self.now_rt()
+            return s, st
         frame = self.ring.next()
         # read the G2D output in place (no copy), quantise with a 256-entry table (exact int8 as
         # uint8 bits) straight into the frame that goes to the NPU (planar models: split HWC -> CHW)
@@ -628,7 +641,10 @@ class Demo:
             self.neutron[i].push(frame, self.seq, self.gen)
         else:
             # PTS = frame number, to drop out-of-order results; wraps the ring frame without copying
-            gstfast.Ring.push(self.appsrcs[i], frame, self.seq * Gst.MSECOND)
+            if isinstance(frame, np.ndarray):
+                gstfast.Ring.push(self.appsrcs[i], frame, self.seq * Gst.MSECOND)
+            else:  # a G2D sample (raw_in)
+                gstfast.push_shared(self.appsrcs[i], frame.get_buffer(), self.seq * Gst.MSECOND)
         self.seq += 1
 
     def on_invoke_done(self, pad, info, i):

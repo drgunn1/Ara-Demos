@@ -75,6 +75,15 @@ Controls: Play/Pause (Space/P), Boxes (W), Headless (H), Info (I), Close (Esc/Q)
 (1/2/4), Tab (next video for the Source list), and a Source list with all clips, single clips, any
 video file (Browse) and live cameras.
 
+**Frames in flight** (in the statistics panel, or `--frames 1`-`4`, `0` = Auto) is how many frames per
+video the NPU has at once: more keep it busier, but each result comes later. Auto uses 2 with one
+video and 1 with several, the best numbers measured on the Ara240. **CPU utilisation** in the panel is
+all six Cortex-A55 cores, everything on the board.
+
+The NPU outputs are decoded in C (`fbdecode.c`, `libfbdecode.so`), about 5 times faster than the
+Python version in `decode.py`, with the same detections (checked on 300 PhenoBench validation
+frames). `FB_PY_DECODE=1` uses the Python version, to compare.
+
 **Videos at once** (in the statistics panel, keys 1/2/4, or `--clips`) shows 1 video, 2 side by
 side or 4 in a 2x2 mosaic, all sharing the Ara240. Each video plays its own source: pick the
 video under *Source list sets* (or press Tab), then all clips, a clip, a file or a camera in the
@@ -100,10 +109,14 @@ and Wayland output. A clip carries on from the same position. From a shell:
 
 ### Future Beets: model and timing
 
-The model (`future-beets-model`, `ara576hwc/`) is YOLO11s-pose fine-tuned at 1024x576 and compiled
-for the Ara240 with an interleaved-RGB (HWC) input: its first layer transposes on the NPU, so the
-host only quantises the G2D's RGB rows to int8 (one table lookup, about 1.5 ms). Its outputs are
-bit-identical to the planar (CHW) build of the same model. `gstfast.py` maps GStreamer buffers
+The model (`future-beets-model`, `ara576hwc_u8/`) is YOLO11s-pose fine-tuned at 1024x576 and
+compiled for the Ara240 with an interleaved uint8 RGB (HWC) input (`input_type: "images:uint8"` in
+the dvrun YAML, 0-255 calibration files): the G2D's RGB buffer goes to the NPU without the CPU
+reading it. The package also has the earlier build with an int8 input, `ara576hwc/`, for which the
+CPU converts every pixel (4-11 ms per frame); `MODEL=ara576hwc future-beets --npu ara240` runs it.
+Accuracy is the same (300 PhenoBench validation frames on the Ara240, F1 at 0.55, uint8 / int8:
+sugar beet 0.918 / 0.916, weed 0.681 / 0.677). With one video shown, frame → aim is 28.5 ms
+(int8: 43 ms). `gstfast.py` maps GStreamer buffers
 for NumPy without copies (this image's PyGObject has no gst-python overrides, so `map()` copies).
 
 The stats panel shows **Capture → aim**: camera timestamp to aim point ready (on video files,

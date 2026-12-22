@@ -19,7 +19,7 @@ then every 6 hours; ARA_DEMOS_UPDATE_CHECK=0 turns that off), shows "Update avai
 and asks before installing. Info > Check for updates checks at once.
 Remote:  pkill -USR1 -f "python3 [w]eed_demo_qt"  (pause)    pkill -USR2 -f "python3 [w]eed_demo_qt"  (boxes)
 
-  python3 weed_demo_qt.py --model ara576hwc/model/model.dvm --ioparams ara576hwc/ioparams.json --loop videos576/*.mp4
+  python3 weed_demo_qt.py --model ara576hwc_u8/model/model.dvm --ioparams ara576hwc_u8/ioparams.json --loop videos576/*.mp4
 """
 import argparse
 import html
@@ -100,13 +100,13 @@ weed. The crosshair is where the laser would fire (the centre of the plant's mas
 PhenoBench sugar beet dataset (University of Bonn, CC BY-SA 4.0), then fine-tuned for a
 1024&times;576 (16:9) camera.</li>
 <li>Compiled with the Ara SDK to int8: about <b>11 ms per frame</b> on the Ara240.
-Two frames are in flight at once, so one frame's PCIe transfer overlaps the next one's compute.</li>
+With one video, two frames are in flight at once, so one frame's PCIe transfer overlaps the next one's compute.</li>
 <li>Accuracy on held-out images (on the chip): sugar beet F1 0.92, weed F1 0.68.</li>
 </ul>
 
 <h3>The pipeline on the i.MX95</h3>
-<p>H.264 decode on the VPU &rarr; scale and colour convert on the G2D &rarr; int8 quantise (Cortex-A55,
-NEON) &rarr; <b>Ara240</b> &rarr; box decode and NMS on the A55 &rarr; this Qt window.</p>
+<p>H.264 decode on the VPU &rarr; scale and colour convert on the G2D &rarr; <b>Ara240</b>
+(the RGB pixels go to it as they are) &rarr; box decode and NMS on the A55 &rarr; this Qt window.</p>
 
 <h3>The videos</h3>
 <p>The <i>sim-boom-camera</i> clips are real top-down drone photos from PhenoBench's validation set,
@@ -115,6 +115,9 @@ Clips filmed at an angle, or with a different camera, are outside what the model
 
 <h3>Statistics panel</h3>
 <ul>
+<li><b>CPU utilisation</b>: all six Cortex-A55 cores together, everything running on the board.</li>
+<li><b>Frames in flight</b>: frames per video that the NPU has at once. More keep it busier, but each result
+comes later. <i>Auto</i> picks the best number for the videos shown; a change starts the videos again.</li>
 <li><b>Inference rate</b>: frames per second through the Ara240; <b>Inference time</b>: one call,
 including the PCIe transfers.</li>
 <li><b>NPU utilisation / temperature</b>: from NXP's ara2-metrics tool (short samples, so it jumps).</li>
@@ -265,19 +268,48 @@ class VideoHost(QWidget):
         p.end()
 
 
+MAX_FRAMES = 4  # frames in flight per video the panel offers
+
+
+def auto_frames(n, backend, single):
+    """Frames in flight per video for n videos at once. Measured on the Ara240, display on: with two
+    videos a second frame adds 13% inferences/s but frame -> aim goes from 40 to 71 ms; with four both
+    get worse (the CPU is the limit)."""
+    return single if n == 1 else 1
+
+
+class CpuMeter:
+    """Utilisation of the whole CPU (all cores, every process) from /proc/stat, about once a second."""
+
+    def __init__(self):
+        self.t, self.last, self.pct = 0.0, None, None
+
+    def read(self):
+        now = time.monotonic()
+        if now - self.t >= 1.0:
+            with open("/proc/stat") as f:
+                v = [int(x) for x in f.readline().split()[1:9]]  # guest time is already in user time
+            total, idle = sum(v), v[3] + v[4]
+            if self.last and total > self.last[0]:
+                self.pct = 100 * (1 - (idle - self.last[1]) / (total - self.last[0]))
+            self.t, self.last = now, (total, idle)
+        return self.pct
+
+
 class RemoteInference:
     """A video's inference in its own process (infer_worker.py), for the mosaic: four engines in
     this process would share one interpreter lock (see infer_worker.py). The video's pipeline here
     sends its G2D frames through a unixfdsink; the worker sends back detections and statistics,
     which go into the QtDemo as if it had made them itself."""
 
-    def __init__(self, demo, sock):
-        self.demo, self.sock = demo, sock
+    def __init__(self, demo, sock, streams):
+        self.demo, self.sock, self.streams = demo, sock, streams
         a = demo.a
         self.proc = subprocess.Popen(
             [sys.executable, os.path.join(HERE, "infer_worker.py"), "--model", a.model]
             + (["--ioparams", a.ioparams] if a.ioparams else [])
-            + ["--weed-conf", str(a.weed_conf), "--beet-conf", str(a.beet_conf), "--scales", a.scales],
+            + ["--weed-conf", str(a.weed_conf), "--beet-conf", str(a.beet_conf), "--scales", a.scales,
+               "--streams", str(streams)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
             preexec_fn=self.worker_init)
         threading.Thread(target=self.reader, daemon=True, name="remote-inference").start()
@@ -421,14 +453,14 @@ class QtDemo(weed_demo.Demo):
         self.ui_sync()
         return r
 
-    def set_remote(self, sock):
+    def set_remote(self, sock, streams=1):
         """Inference in a worker process fed through `sock` (None: back in this process)."""
         if self.remote is not None:
             self.remote.close()
             self.remote = None
         self.remote_sock = sock
         if sock:
-            self.remote = RemoteInference(self, sock)
+            self.remote = RemoteInference(self, sock, streams)
 
     def ui_sync(self):
         if hasattr(self, "btn_pause"):
@@ -517,9 +549,13 @@ class Window(QWidget):
         # stats panel
         panel = QFrame(objectName="panel")
         panel.setFixedWidth(400)
+        # its contents must not make the window taller than the screen (Weston disconnects a full-screen
+        # window that asks for that): with too many lines they get squeezed instead
+        panel.setMinimumHeight(600)
         g = QGridLayout(panel)
-        g.setContentsMargins(22, 14, 22, 18)
-        g.setVerticalSpacing(6)
+        g.setContentsMargins(22, 10, 22, 10)
+        g.setVerticalSpacing(3)
+        g.setColumnStretch(1, 1)
         self.vals = {}
         self.keys = {}
         row = 0
@@ -563,6 +599,8 @@ class Window(QWidget):
             stat("npu", "NPU utilisation")
             stat("temp", "NPU temperature")
         section("NXP i.MX95 HOST")
+        stat("cpu", "CPU utilisation")
+        self.cpu = CpuMeter()
         stat("pre", "Pre-process")
         stat("post", "Post-process")
         stat("disp", "Display rate")
@@ -575,12 +613,19 @@ class Window(QWidget):
                      " border-radius:8px; padding:4px 10px;} QComboBox:hover{border-color:%s;}"
                      " QComboBox QAbstractItemView{background:#2b3236; color:white; font-size:17px;"
                      " selection-background-color:%s;}" % (GREEN, DARK_GREEN))
-        self.nbox, self.pbox = QComboBox(), QComboBox()
+        self.nbox, self.pbox, self.fbox = QComboBox(), QComboBox(), QComboBox()
         for n in (1,) + MULTI:
             self.nbox.addItem(LAYOUT_NAMES[n], n)
         self.nbox.activated.connect(lambda i: self.set_layout(self.nbox.itemData(i)))
         self.pbox.activated.connect(self.select_panel)
-        for key, name, box in (("layout", "Videos at once", self.nbox), ("panel", "Source list sets", self.pbox)):
+        # frames in flight to the NPU, per video: more keep it busier, but each result comes later
+        self.fbox.addItem("Auto", 0)
+        for n in range(1, MAX_FRAMES + 1):
+            self.fbox.addItem(str(n), n)
+        self.fbox.setCurrentIndex(self.fbox.findData(demo.a.frames))
+        self.fbox.activated.connect(lambda i: self.set_frames(self.fbox.itemData(i)))
+        for key, name, box in (("layout", "Videos at once", self.nbox), ("panel", "Source list sets", self.pbox),
+                               ("frames", "Frames in flight", self.fbox)):
             k = QLabel(name)
             k.setProperty("class", "key")
             box.setStyleSheet(combo_css)
@@ -695,6 +740,9 @@ class Window(QWidget):
         self.extra_files = []
         self.cameras = []
         self.n_videos = 1  # videos shown at once
+        demo.streams = self.frames_in_flight(1)
+        self.frames_now = demo.streams  # what the videos run with
+        self.show_frames()
         self.panel = 0  # the video the Source list sets
         self.panel_src = [("all",)] * MAX_VIDEOS  # what each video plays (kept when the layout changes)
         self.src.activated.connect(self.on_source)
@@ -802,6 +850,20 @@ class Window(QWidget):
         self.src.blockSignals(False)
         self.update_stats()
 
+    def frames_in_flight(self, n):
+        """Frames in flight per video with n videos: the panel's choice, or the best one (Auto)."""
+        return self.fbox.currentData() or auto_frames(n, self.demo.backend, self.demo.a.streams)
+
+    def show_frames(self):
+        self.fbox.setItemText(0, f"Auto ({auto_frames(self.n_videos, self.demo.backend, self.demo.a.streams)})")
+
+    def set_frames(self, k):
+        """Frames in flight per video (0: Auto). The videos start again with the new number."""
+        before = self.frames_now
+        self.fbox.setCurrentIndex(self.fbox.findData(k))
+        if self.frames_in_flight(self.n_videos) != before:
+            self.set_layout(self.n_videos)
+
     def set_layout(self, n):
         """1, 2 (side by side) or 4 (2x2 mosaic) videos at once, each playing its own source
         (panel_src: clips, one clip, a camera). With several videos each has its own pipeline
@@ -834,13 +896,20 @@ class Window(QWidget):
         for k, x in enumerate(chans):
             if n == 1:
                 x.set_remote(None)  # back to inference in this process
+                x.streams = self.frames_in_flight(1)
                 x.display_max_w = weed_demo.DISPLAY_MAX_W
             else:
-                if x.remote is None:  # workers load the model once and stay while n > 1
-                    x.set_remote(f"/tmp/future-beets-mosaic-{os.getpid()}-{k}.sock")
+                # workers load the model once and stay while n > 1, unless they need other streams
+                streams = self.frames_in_flight(n)
+                if x.remote is None or x.remote.streams != streams:
+                    x.set_remote(f"/tmp/future-beets-mosaic-{os.getpid()}-{k}.sock", streams)
                 x.display_max_w = TILE_W
             x.headless, x.show_boxes, x.paused = d.headless, d.show_boxes, False
         self.n_videos = n
+        if self.frames_now != self.frames_in_flight(n):
+            self.frames_now = self.frames_in_flight(n)
+            print(f"frames in flight: {self.frames_now} per video", flush=True)
+        self.show_frames()
         if self.nbox.currentIndex() != self.nbox.findData(n):
             self.nbox.setCurrentIndex(self.nbox.findData(n))
         self.pbox.clear()
@@ -1072,12 +1141,14 @@ class Window(QWidget):
         mean = lambda v: sum(v) / len(v) if v else 0.0
         self.vals["weeds"].setText(str(nw))
         self.vals["beets"].setText(str(nb))
-        self.keys["fps"].setText(f"Inference rate ({len(chans)} videos)" if multi else "Inference rate")
+        self.keys["fps"].setText("Inference rate (all)" if multi else "Inference rate")
         self.vals["fps"].setText(f"{sum(fps):.1f} FPS")
         self.vals["infer"].setText(f"{mean([x.inf_ms for x in chans]):.1f} ms")
         if "npu" in self.vals:
             self.vals["npu"].setText("--" if d.npu_util is None else f"{d.npu_util:.0f} %")
             self.vals["temp"].setText("--" if d.npu_temp is None else f"{d.npu_temp:.0f} °C")
+        cpu = self.cpu.read()
+        self.vals["cpu"].setText("--" if cpu is None else f"{cpu:.0f} %")
         self.vals["pre"].setText(f"{mean([x.pre_ms for x in chans]):.1f} ms")
         self.vals["post"].setText(f"{mean([x.dec_ms for x in chans]):.1f} ms")
         self.keys["disp"].setText("Display rate (each)" if multi else "Display rate")
@@ -1189,7 +1260,10 @@ def main():
     ap.add_argument("--weed-conf", type=float, default=0.55)
     ap.add_argument("--beet-conf", type=float, default=0.55)
     ap.add_argument("--loop", action="store_true")
-    ap.add_argument("--streams", type=int, default=2)
+    ap.add_argument("--streams", type=int, default=2, help="frames in flight with one video when --frames is 0 (Auto)")
+    ap.add_argument("--frames", type=int, choices=range(MAX_FRAMES + 1), default=int(os.environ.get("FB_WORKER_STREAMS", 0)),
+                    help="frames in flight per video: 1-4, or 0 (default): the best number for the videos shown; "
+                         "also in the panel")
     ap.add_argument("--scales", default=os.path.join(HERE, "video_scales.json"))
     ap.add_argument("--windowed", action="store_true", help="don't go full screen")
     ap.add_argument("--screenshot", help="save the window to this PNG after --shot-after seconds (remote checks)")

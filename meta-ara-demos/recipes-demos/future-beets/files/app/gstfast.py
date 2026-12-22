@@ -51,6 +51,8 @@ _gst.gst_memory_unmap.argtypes = [C.c_void_p, C.POINTER(MapInfo)]
 _gst.gst_mini_object_unref.argtypes = [C.c_void_p]
 _gst.gst_buffer_new_wrapped_full.argtypes = [C.c_int, C.c_void_p, C.c_size_t, C.c_size_t, C.c_size_t, C.c_void_p, C.c_void_p]
 _gst.gst_buffer_new_wrapped_full.restype = C.c_void_p
+_gst.gst_buffer_copy.argtypes = [C.c_void_p]
+_gst.gst_buffer_copy.restype = C.c_void_p
 _app.gst_app_src_push_buffer.argtypes = [C.c_void_p, C.c_void_p]  # takes ownership of the buffer
 _app.gst_app_src_push_buffer.restype = C.c_int
 _capi.PyCapsule_GetPointer.argtypes = [C.py_object, C.c_char_p]
@@ -164,6 +166,13 @@ class Ring:
         ptr = _gst.gst_buffer_new_wrapped_full(0, frame.ctypes.data, frame.nbytes, 0, frame.nbytes, None, None)
         C.c_uint64.from_address(ptr + _PTS_OFFSET).value = pts
         return _app.gst_app_src_push_buffer(gobject_ptr(appsrc), ptr)
+
+
+def push_shared(appsrc, buf, pts):
+    """Push a Gst.Buffer's memory (shared, not copied) as a new buffer with its own PTS."""
+    ptr = _gst.gst_buffer_copy(buffer_ptr(buf))
+    C.c_uint64.from_address(ptr + _PTS_OFFSET).value = pts
+    return _app.gst_app_src_push_buffer(gobject_ptr(appsrc), ptr)
 
 
 # ---- overlay image and display-sink stats, through ctypes ----

@@ -1,5 +1,5 @@
 SUMMARY = "Future Beets the Weeds: sugar beet / weed laser-aiming demo on i.MX95 + NXP Ara240"
-DESCRIPTION = "Qt (PySide6) demo: YOLO11s-pose (1024x576 int8, interleaved-RGB input, compiled with the Ara SDK r3.0) finds \
+DESCRIPTION = "Qt (PySide6) demo: YOLO11s-pose (1024x576 int8, interleaved uint8 RGB input, compiled with the Ara SDK r3.0) finds \
 sugar beets and weeds and gives a laser aim point on each weed. Video comes from files or live \
 cameras (USB UVC via V4L2, MIPI such as the OS08A20 via libcamera + the i.MX95 ISP); decode on the \
 VPU, scaling on the G2D, inference on the Ara240 through NNStreamer, display through waylandsink \
@@ -8,12 +8,12 @@ Neutron NPU instead."
 HOMEPAGE = "https://www.futureelectronics.com"
 SECTION = "demos"
 # PR is raised by scripts/publish-feed.py when the contents change
-PR = "r2"
+PR = "r3"
 
 # The application (see LICENSE.txt). The model and the video clips are their own recipes
 # (future-beets-model, future-beets-videos), so a code update doesn't download them again.
 LICENSE = "Proprietary"
-LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=3838a448c04c49085785e675df672e14"
+LIC_FILES_CHKSUM = "file://LICENSE.txt;md5=ad032a0ca55ab695e9d8741cb996d949"
 
 SRC_URI = " \
     file://app \
@@ -27,6 +27,7 @@ inherit systemd pkgconfig
 
 # libfbov.so (app/fbov.c): draws the detection boxes on a C thread, for gdkpixbufoverlay or as
 # overlay composition meta that the G2D blends
+# libfbdecode.so (app/fbdecode.c): decodes the NPU outputs, for decode.py (which does it in Python without it)
 DEPENDS = "cairo glib-2.0 gdk-pixbuf gstreamer1.0 gstreamer1.0-plugins-base"
 
 # where everything lives on the target; run_demo_qt.sh works relative to its own folder
@@ -37,6 +38,7 @@ do_configure[noexec] = "1"
 do_compile() {
     ${CC} ${CFLAGS} ${LDFLAGS} -shared -fPIC -o ${B}/libfbov.so ${S}/app/fbov.c \
         $(pkg-config --cflags --libs cairo gobject-2.0 gdk-pixbuf-2.0 gstreamer-1.0 gstreamer-video-1.0)
+    ${CC} ${CFLAGS} -O3 ${LDFLAGS} -shared -fPIC -o ${B}/libfbdecode.so ${S}/app/fbdecode.c -lm
 }
 
 do_install() {
@@ -46,7 +48,7 @@ do_install() {
         install -m 0644 ${S}/app/$f ${D}${APPDIR}/
     done
     install -m 0755 ${S}/app/run_demo_qt.sh ${S}/app/run_demo.sh ${D}${APPDIR}/
-    install -m 0755 ${B}/libfbov.so ${D}${APPDIR}/
+    install -m 0755 ${B}/libfbov.so ${B}/libfbdecode.so ${D}${APPDIR}/
     install -m 0644 ${S}/app/assets/future_electronics_logo.svg ${D}${APPDIR}/assets/
 
     install -d ${D}${bindir}
@@ -61,6 +63,7 @@ FILES:${PN} = " \
     ${APPDIR}/*.sh \
     ${APPDIR}/*.json \
     ${APPDIR}/libfbov.so \
+    ${APPDIR}/libfbdecode.so \
     ${APPDIR}/assets \
     ${bindir}/future-beets \
     ${systemd_system_unitdir}/future-beets.service \
@@ -71,7 +74,7 @@ SYSTEMD_SERVICE:${PN} = "future-beets.service"
 SYSTEMD_AUTO_ENABLE:${PN} = "disable"
 
 RDEPENDS:${PN} = " \
-    future-beets-model \
+    future-beets-model (>= 1.0-r1) \
     ara-demos-update \
     bash \
     python3-modules \
